@@ -393,10 +393,32 @@ impl Store {
         Ok(())
     }
 
+    /// Remove every device setting whose key starts with `prefix`.
+    pub fn delete_device_settings(&self, prefix: &str) -> Result<usize> {
+        let pattern = format!(
+            "{}%",
+            prefix
+                .replace('\\', "\\\\")
+                .replace('%', "\\%")
+                .replace('_', "\\_")
+        );
+        Ok(self.conn.execute(
+            "DELETE FROM device_settings WHERE key LIKE ?1 ESCAPE '\\'",
+            [pattern],
+        )?)
+    }
+
     /// Write a consistent copy of the database to `path`, which must not exist.
     pub fn backup_to(&self, path: &Path) -> Result<()> {
         self.conn
             .execute("VACUUM INTO ?1", [path.to_string_lossy()])?;
+        Ok(())
+    }
+
+    /// Remove every synced item, keeping device settings and the clock. Used by
+    /// "Use cloud data" (sync-design §8) after a backup.
+    pub fn clear_synced_data(&mut self) -> Result<()> {
+        self.conn.execute("DELETE FROM records", [])?;
         Ok(())
     }
 }

@@ -343,3 +343,20 @@ fn unreadable_rows_are_reported_not_fatal() {
     assert_eq!(loaded.skipped.len(), 1);
     assert_eq!(loaded.skipped[0].1, broken.id);
 }
+
+#[test]
+fn device_settings_can_be_cleared_by_prefix() {
+    let s = store(1);
+    s.set_device_setting("sync.seen.a", "1").unwrap();
+    s.set_device_setting("sync.seen.b", "2").unwrap();
+    s.set_device_setting("sync_seen_x", "literal underscore")
+        .unwrap();
+    s.set_device_setting("theme", "dark").unwrap();
+    assert_eq!(s.delete_device_settings("sync.seen.").unwrap(), 2);
+    assert_eq!(
+        s.delete_device_settings("sync_").unwrap(),
+        1,
+        "_ is not a wildcard"
+    );
+    assert_eq!(s.device_setting("theme").unwrap().as_deref(), Some("dark"));
+}

@@ -37,12 +37,15 @@ The sync engine talks to storage through one small trait in the Rust core:
 
 ```rust
 trait SyncBackend {
-    fn list(&self, dir: &str) -> Result<Vec<Entry>>;   // name, size, modified, content hash
-    fn read(&self, path: &str) -> Result<Vec<u8>>;
-    fn write(&self, path: &str, bytes: &[u8]) -> Result<()>; // atomic: temp file + rename
-    fn delete(&self, path: &str) -> Result<()>;
+    fn list(&self, dir: &str) -> Result<Vec<Entry>>;          // name, is_dir; missing dir = empty
+    fn read(&self, path: &str) -> Result<Option<Vec<u8>>>;    // None = no such file
+    fn write(&self, path: &str, bytes: &[u8]) -> Result<()>;  // atomic: temp file + rename
+    fn delete(&self, path: &str) -> Result<()>;               // missing file is fine
+    fn rename(&self, from: &str, to: &str) -> Result<()>;     // moves to history/
 }
 ```
+
+Implemented in `crates/sync` (`backend.rs`; `LocalFolder` is phase 1).
 
 | Phase | Backend | Notes |
 |---|---|---|
@@ -175,9 +178,12 @@ that the sync files use). Unknown fields are simply more keys in that object.
 }
 ```
 
-`device.json` is written **last** in every sync. Its `files` hashes let a
-reader detect a sync that is still in progress (a hash that does not match the
-file it can see): it then skips that device this round and tries again later.
+`device.json` is written **last** in every sync, and only when a file or the
+device's own details changed: other devices treat an unchanged `device.json`
+(same SHA-256 as last merged) as "nothing new" and skip reading that device.
+Its `files` hashes let a reader detect a sync that is still in progress (a hash
+that does not match the file it can see): it then skips that device this round
+and tries again later.
 
 ### Entity files
 
@@ -308,7 +314,7 @@ sync folder (inotify) in phase 1 and uses Dropbox long-polling in phase 2.
 
 **Disconnecting** keeps local data untouched and leaves the device folder in
 the sync root (other devices keep its data). "Remove this device from sync"
-additionally deletes `devices/<own-uuid>/`.
+additionally moves `devices/<own-uuid>/` to `history/<timestamp>-left/`.
 
 **Removing another device** (e.g. a lost phone): the sync settings list every
 device folder with its name and last sync time; removing one moves its folder
