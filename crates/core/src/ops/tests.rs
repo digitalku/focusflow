@@ -232,3 +232,26 @@ fn undo_helpers_and_waiting() {
     assert_eq!((t.status, t.dropped_at), (TaskStatus::Active, None));
     assert!(uncomplete(&mut k.snap, a).unwrap().is_empty());
 }
+
+#[test]
+fn delete_takes_the_subtree_and_restore_brings_it_back() {
+    let mut k = Kit::new();
+    let p = k.project("P", ProjectType::Parallel);
+    let a = k.action(Some(p), "a");
+    let a1 = k.action(Some(a), "a1");
+    let a11 = k.action(Some(a1), "a11");
+    let b = k.action(Some(p), "b");
+
+    let c = delete_task(&mut k.snap, a).unwrap();
+    assert_eq!(c.tasks, vec![a, a1, a11]);
+    assert!(k.snap.task(a11).is_none());
+    assert!(k.snap.task(b).is_some());
+
+    let c = restore_tasks(&mut k.snap, &[a, a1, a11]).unwrap();
+    assert_eq!(c.tasks, vec![a, a1, a11]);
+    assert!(k.snap.task(a11).is_some());
+    assert_eq!(
+        delete_task(&mut k.snap, Uuid::nil()),
+        Err(OpError::NotFound(Uuid::nil()))
+    );
+}

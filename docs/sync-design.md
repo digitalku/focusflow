@@ -101,6 +101,10 @@ These must be in the SQLite schema from the first version, because adding them
 later is far harder than adding them now. The entities themselves are in
 domain-model §3.
 
+Implemented in `crates/store`: one row per item, holding its fields as a JSON
+object and a clock for every field (stored expanded, without the `_` default
+that the sync files use). Unknown fields are simply more keys in that object.
+
 - **UUID identity** for every synced entity. UUIDv7 (time-ordered) for new
   items; deterministic **UUIDv5** where two devices must create the same item
   independently: task-tag links (`UUIDv5(task_id, tag_id)`) and the next

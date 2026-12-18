@@ -169,5 +169,47 @@ pub fn set_waiting(snap: &mut Snapshot, id: Uuid, waiting: bool) -> Result<Chang
     Ok(changes)
 }
 
+/// Delete a task with its whole subtree (§9): each gets a tombstone. The
+/// storage layer writes them in one transaction, so they share one `deleted`
+/// clock; Restore uses that to bring back exactly this delete.
+pub fn delete_task(snap: &mut Snapshot, id: Uuid) -> Result<Changes, OpError> {
+    snap.task(id).ok_or(OpError::NotFound(id))?;
+    let mut ids = vec![id];
+    let mut i = 0;
+    while i < ids.len() {
+        let parent = ids[i];
+        let mut children: Vec<Uuid> = snap
+            .live_tasks()
+            .filter(|t| t.parent_id == Some(parent) && !ids.contains(&t.id))
+            .map(|t| t.id)
+            .collect();
+        children.sort();
+        ids.extend(children);
+        i += 1;
+    }
+    let mut changes = Changes::default();
+    for id in ids {
+        if let Some(t) = snap.tasks.get_mut(&id) {
+            t.deleted = true;
+            changes.task(id);
+        }
+    }
+    Ok(changes)
+}
+
+/// Undelete tasks (Restore, §9). Which tasks belong to one delete is decided
+/// by the storage layer from their `deleted` clocks.
+pub fn restore_tasks(snap: &mut Snapshot, ids: &[Uuid]) -> Result<Changes, OpError> {
+    let mut changes = Changes::default();
+    for &id in ids {
+        let t = snap.tasks.get_mut(&id).ok_or(OpError::NotFound(id))?;
+        if t.deleted {
+            t.deleted = false;
+            changes.task(id);
+        }
+    }
+    Ok(changes)
+}
+
 #[cfg(test)]
 mod tests;
