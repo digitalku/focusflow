@@ -1,0 +1,173 @@
+//! Operations that change several things at once (domain-model §4, §7, §9).
+//! Each works on a [`Snapshot`] and reports which entities it changed, so the
+//! storage layer can stamp their changed fields with new clocks.
+
+use chrono::{DateTime, NaiveDate, Utc};
+use uuid::Uuid;
+
+use crate::model::TaskStatus;
+use crate::repeat::spawn_next_occurrence;
+use crate::snapshot::Snapshot;
+
+#[derive(Debug, Clone, Copy)]
+pub struct OpContext {
+    pub now: DateTime<Utc>,
+    /// The device's local date.
+    pub today: NaiveDate,
+}
+
+/// Ids of the entities an operation wrote, in the order it wrote them.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct Changes {
+    pub tasks: Vec<Uuid>,
+    pub task_tags: Vec<Uuid>,
+}
+
+impl Changes {
+    pub(crate) fn task(&mut self, id: Uuid) {
+        if !self.tasks.contains(&id) {
+            self.tasks.push(id);
+        }
+    }
+
+    pub(crate) fn task_tag(&mut self, id: Uuid) {
+        if !self.task_tags.contains(&id) {
+            self.task_tags.push(id);
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.tasks.is_empty() && self.task_tags.is_empty()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Outcome {
+    Done(Changes),
+    /// The task still has remaining children. Ask "Complete all" / "Cancel",
+    /// then call again with `confirmed = true`.
+    NeedsConfirmation {
+        remaining_children: usize,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum OpError {
+    #[error("task {0} not found")]
+    NotFound(Uuid),
+}
+
+fn open_children(snap: &Snapshot, id: Uuid) -> usize {
+    snap.live_tasks()
+        .filter(|t| t.parent_id == Some(id) && t.is_open())
+        .count()
+}
+
+/// Complete a task. Its children are not rewritten: they are completed through
+/// it (§4). A repeating occurrence creates the next one (§7). A parent with
+/// `complete_with_children` completes itself when its last child is done (§6).
+pub fn complete(
+    snap: &mut Snapshot,
+    id: Uuid,
+    confirmed: bool,
+    ctx: &OpContext,
+) -> Result<Outcome, OpError> {
+    let task = snap.task(id).ok_or(OpError::NotFound(id))?;
+    if task.status != TaskStatus::Active {
+        return Ok(Outcome::Done(Changes::default()));
+    }
+    let remaining = open_children(snap, id);
+    if remaining > 0 && !confirmed {
+        return Ok(Outcome::NeedsConfirmation {
+            remaining_children: remaining,
+        });
+    }
+    let mut changes = Changes::default();
+    complete_one(snap, id, ctx, &mut changes);
+    Ok(Outcome::Done(changes))
+}
+
+fn complete_one(snap: &mut Snapshot, id: Uuid, ctx: &OpContext, changes: &mut Changes) {
+    let Some(task) = snap.tasks.get_mut(&id) else {
+        return;
+    };
+    task.status = TaskStatus::Completed;
+    task.completed_at = Some(ctx.now);
+    let parent = task.parent_id;
+    changes.task(id);
+    spawn_next_occurrence(snap, id, ctx, changes);
+
+    if let Some(p) = parent.and_then(|p| snap.task(p))
+        && p.complete_with_children
+        && p.status == TaskStatus::Active
+        && open_children(snap, p.id) == 0
+    {
+        complete_one(snap, p.id, ctx, changes);
+    }
+}
+
+/// Mark a completed task active again. Only this task changes; a completed
+/// ancestor still completes it (§4).
+pub fn uncomplete(snap: &mut Snapshot, id: Uuid) -> Result<Changes, OpError> {
+    snap.task(id).ok_or(OpError::NotFound(id))?;
+    let mut changes = Changes::default();
+    let task = snap.tasks.get_mut(&id).expect("checked above");
+    if task.status == TaskStatus::Completed {
+        task.status = TaskStatus::Active;
+        task.completed_at = None;
+        changes.task(id);
+    }
+    Ok(changes)
+}
+
+/// Drop a task: "I will not do this" (§9). Dropping a repeating occurrence
+/// skips to the next one (§7).
+pub fn drop_task(snap: &mut Snapshot, id: Uuid, ctx: &OpContext) -> Result<Changes, OpError> {
+    snap.task(id).ok_or(OpError::NotFound(id))?;
+    let mut changes = Changes::default();
+    let task = snap.tasks.get_mut(&id).expect("checked above");
+    if task.status != TaskStatus::Active {
+        return Ok(changes);
+    }
+    task.status = TaskStatus::Dropped;
+    task.dropped_at = Some(ctx.now);
+    changes.task(id);
+    spawn_next_occurrence(snap, id, ctx, &mut changes);
+    Ok(changes)
+}
+
+/// Make a dropped task active again.
+pub fn undrop(snap: &mut Snapshot, id: Uuid) -> Result<Changes, OpError> {
+    snap.task(id).ok_or(OpError::NotFound(id))?;
+    let mut changes = Changes::default();
+    let task = snap.tasks.get_mut(&id).expect("checked above");
+    if task.status == TaskStatus::Dropped {
+        task.status = TaskStatus::Active;
+        task.dropped_at = None;
+        changes.task(id);
+    }
+    Ok(changes)
+}
+
+/// The Inspector's Active / Waiting choice (§5). Choosing Waiting un-completes
+/// the task first if needed; choosing Active clears `waiting`.
+pub fn set_waiting(snap: &mut Snapshot, id: Uuid, waiting: bool) -> Result<Changes, OpError> {
+    let mut changes = if waiting {
+        uncomplete(snap, id)?
+    } else {
+        Changes::default()
+    };
+    let task = snap
+        .tasks
+        .get_mut(&id)
+        .filter(|t| !t.deleted)
+        .ok_or(OpError::NotFound(id))?;
+    if task.waiting != waiting {
+        task.waiting = waiting;
+        changes.task(id);
+    }
+    Ok(changes)
+}
+
+#[cfg(test)]
+mod tests;
