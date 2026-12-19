@@ -5,11 +5,13 @@
 use chrono::{Local, NaiveDate, Utc};
 use focusflow_core::compute::{Computed, Context, Kind, compute};
 use focusflow_core::ids::new_id;
-use focusflow_core::model::{Folder, FolderStatus, ProjectRole, ProjectType, Settings, Task};
-use focusflow_core::ops::{self, OpContext, Outcome};
+use focusflow_core::model::{
+    Folder, FolderStatus, ProjectRole, ProjectType, Settings, Tag, TagStatus, Task,
+};
+use focusflow_core::ops::{self, Changes, OpContext, Outcome};
 use focusflow_core::order::OrderKey;
 use focusflow_core::snapshot::{Snapshot, TreeIndex};
-use focusflow_core::views::{self, Ctx, Perspective, Toggles, View};
+use focusflow_core::views::{self, Ctx, Filter, Perspective, Toggles, View};
 use focusflow_store::{DeletedTask, Store, StoreError};
 use uuid::Uuid;
 
@@ -19,7 +21,7 @@ pub enum ModelError {
     Store(#[from] StoreError),
     #[error(transparent)]
     Op(#[from] ops::OpError),
-    #[error("a task cannot move into its own subtree")]
+    #[error("an item cannot move into itself")]
     Cycle,
 }
 
@@ -110,6 +112,11 @@ impl Model {
         views::search(&self.ctx(), query)
     }
 
+    /// Apply the quick filter to a view.
+    pub fn narrow(&self, view: View, filter: &Filter) -> View {
+        views::narrow(&self.ctx(), view, filter)
+    }
+
     pub fn recently_deleted(&self) -> Result<Vec<DeletedTask>> {
         Ok(self.store.recently_deleted()?)
     }
@@ -145,7 +152,19 @@ impl Model {
         OrderKey::after(siblings.iter().map(|t| &t.order).max())
     }
 
+    #[cfg(test)]
     pub fn add_task(&mut self, title: &str, place: Place, flagged: bool) -> Result<Uuid> {
+        self.add_tagged_task(title, place, flagged, &[])
+    }
+
+    /// Add a task with tags, in one change.
+    pub fn add_tagged_task(
+        &mut self,
+        title: &str,
+        place: Place,
+        flagged: bool,
+        tags: &[Uuid],
+    ) -> Result<Uuid> {
         let parent = match place {
             Place::Inbox => None,
             Place::Under(p) => Some(p),
@@ -159,9 +178,53 @@ impl Model {
         t.parent_id = parent;
         t.flagged = flagged;
         let id = t.id;
-        self.store.write(&[&t])?;
+        self.snap.insert_task(t);
+        let mut changes = Changes::default();
+        changes.tasks.push(id);
+        let ctx = self.op_ctx();
+        for &tag in tags {
+            let c = ops::add_tag(&mut self.snap, id, tag, &ctx)?;
+            changes.task_tags.extend(c.task_tags);
+        }
+        self.store.apply(&self.snap, &changes)?;
         self.reload()?;
         Ok(id)
+    }
+
+    /// Quick entry: `#name` words that name an existing tag put that tag on
+    /// the task and leave the title. Other words, `#123` included, stay.
+    pub fn add_from_text(
+        &mut self,
+        text: &str,
+        place: Place,
+        flagged: bool,
+        tags: &[Uuid],
+    ) -> Result<Uuid> {
+        let (title, mut found) = self.split_tags(text);
+        for t in tags {
+            if !found.contains(t) {
+                found.push(*t);
+            }
+        }
+        self.add_tagged_task(&title, place, flagged, &found)
+    }
+
+    /// The title without the `#tag` words that name a tag, and those tags.
+    pub fn split_tags(&self, text: &str) -> (String, Vec<Uuid>) {
+        let mut words = Vec::new();
+        let mut tags = Vec::new();
+        for w in text.split_whitespace() {
+            let tag = w
+                .strip_prefix('#')
+                .filter(|n| n.chars().next().is_some_and(char::is_alphabetic))
+                .and_then(|n| self.find_tag(n));
+            match tag {
+                Some(t) if !tags.contains(&t) => tags.push(t),
+                Some(_) => {}
+                None => words.push(w),
+            }
+        }
+        (words.join(" "), tags)
     }
 
     pub fn add_project(&mut self, name: &str, folder: Option<Uuid>) -> Result<Uuid> {
@@ -406,6 +469,173 @@ impl Model {
     }
 
     // -----------------------------------------------------------------------
+    // Tags (domain-model §3.4, §3.5)
+
+    /// The order key after the last live tag under `parent`.
+    fn tag_order_at_end(&self, parent: Option<Uuid>) -> OrderKey {
+        OrderKey::after(
+            self.snap
+                .tags
+                .values()
+                .filter(|t| !t.deleted && t.parent_id == parent)
+                .map(|t| &t.order)
+                .max(),
+        )
+    }
+
+    pub fn add_tag(&mut self, name: &str, parent: Option<Uuid>) -> Result<Uuid> {
+        let t = Tag {
+            id: new_id(),
+            deleted: false,
+            created_at: Utc::now(),
+            name: name.trim().into(),
+            parent_id: parent,
+            order: self.tag_order_at_end(parent),
+            status: TagStatus::Active,
+            color: None,
+        };
+        let id = t.id;
+        self.store.write(&[&t])?;
+        self.reload()?;
+        Ok(id)
+    }
+
+    pub fn edit_tag(&mut self, id: Uuid, edit: impl FnOnce(&mut Tag)) -> Result<bool> {
+        let Some(before) = self.snap.tag(id) else {
+            return Ok(false);
+        };
+        let mut t = before.clone();
+        edit(&mut t);
+        if &t == before {
+            return Ok(false);
+        }
+        self.store.write(&[&t])?;
+        self.reload()?;
+        Ok(true)
+    }
+
+    /// Move a tag under another one (`None`: the top level), last there.
+    pub fn move_tag(&mut self, id: Uuid, parent: Option<Uuid>) -> Result<bool> {
+        let mut cur = parent;
+        let mut seen = Vec::new();
+        while let Some(c) = cur {
+            if c == id {
+                return Err(ModelError::Cycle);
+            }
+            if seen.contains(&c) {
+                break;
+            }
+            seen.push(c);
+            cur = self.snap.tag(c).and_then(|t| t.parent_id);
+        }
+        if self.snap.tag(id).is_some_and(|t| t.parent_id == parent) {
+            return Ok(false);
+        }
+        let order = self.tag_order_at_end(parent);
+        self.edit_tag(id, |t| {
+            t.parent_id = parent;
+            t.order = order;
+        })
+    }
+
+    /// Delete a tag: its links go, the tasks stay; its child tags move up.
+    pub fn delete_tag(&mut self, id: Uuid) -> Result<()> {
+        let Some(tag) = self.snap.tag(id).cloned() else {
+            return Ok(());
+        };
+        let mut tags: Vec<Tag> = self
+            .snap
+            .tags
+            .values()
+            .filter(|t| !t.deleted && t.parent_id == Some(id))
+            .cloned()
+            .collect();
+        for t in &mut tags {
+            t.parent_id = tag.parent_id;
+        }
+        let mut gone = tag;
+        gone.deleted = true;
+        tags.push(gone);
+        let links = ops::unlink_tag(&mut self.snap, id);
+        self.store.apply(&self.snap, &links)?;
+        self.store.write(&tags.iter().collect::<Vec<_>>())?;
+        self.reload()
+    }
+
+    pub fn tag_task(&mut self, task: Uuid, tag: Uuid) -> Result<()> {
+        let ctx = self.op_ctx();
+        let c = ops::add_tag(&mut self.snap, task, tag, &ctx)?;
+        self.store.apply(&self.snap, &c)?;
+        self.reload()
+    }
+
+    pub fn untag_task(&mut self, task: Uuid, tag: Uuid) -> Result<()> {
+        let c = ops::remove_tag(&mut self.snap, task, tag);
+        self.store.apply(&self.snap, &c)?;
+        self.reload()
+    }
+
+    /// Tags for pickers and the quick filter, in outline order with depth.
+    /// Dropped tags are left out (§3.4).
+    pub fn tags(&self) -> Vec<(Uuid, String, u32)> {
+        views::tag_tree(&self.snap, false)
+            .into_iter()
+            .filter_map(|(id, depth)| self.snap.tag(id).map(|t| (id, t.name.clone(), depth)))
+            .collect()
+    }
+
+    /// "Places › Office": the tag's name after the names above it.
+    pub fn tag_path(&self, id: Uuid) -> String {
+        let mut names = Vec::new();
+        let mut seen = Vec::new();
+        let mut cur = self.snap.tag(id);
+        while let Some(t) = cur {
+            if seen.contains(&t.id) {
+                break;
+            }
+            seen.push(t.id);
+            names.push(t.name.as_str());
+            cur = t.parent_id.and_then(|p| self.snap.tag(p));
+        }
+        names.reverse();
+        names.join(" › ")
+    }
+
+    /// A task's tags, in its order.
+    pub fn tags_of(&self, task: Uuid) -> Vec<&Tag> {
+        self.snap
+            .links_of(task)
+            .iter()
+            .filter_map(|l| self.snap.tag(l.tag_id))
+            .collect()
+    }
+
+    /// The tag with this name, ignoring case, spaces, `-` and `_`, so
+    /// `deep-work` finds "Deep work". Dropped tags only when nothing else has
+    /// the name.
+    pub fn find_tag(&self, name: &str) -> Option<Uuid> {
+        fn norm(s: &str) -> String {
+            s.chars()
+                .filter(|c| !c.is_whitespace() && *c != '-' && *c != '_')
+                .flat_map(char::to_lowercase)
+                .collect()
+        }
+        let want = norm(name);
+        if want.is_empty() {
+            return None;
+        }
+        let tree = views::tag_tree(&self.snap, true);
+        let named = |dropped: bool| {
+            tree.iter().map(|(id, _)| *id).find(|id| {
+                self.snap.tag(*id).is_some_and(|t| {
+                    (t.status == TagStatus::Dropped) == dropped && norm(&t.name) == want
+                })
+            })
+        };
+        named(false).or_else(|| named(true))
+    }
+
+    // -----------------------------------------------------------------------
     // Reading helpers for the UI
 
     /// Remaining projects in outline order, for pickers.
@@ -414,7 +644,7 @@ impl Model {
         view.rows()
             .filter_map(|r| match r.item {
                 views::Item::Task(id) => self.snap.task(id),
-                views::Item::Folder(_) => None,
+                views::Item::Folder(_) | views::Item::Tag(_) => None,
             })
             .filter(|t| t.is_project())
             .map(|t| (t.id, t.title.clone()))
@@ -434,7 +664,7 @@ impl Model {
                 views::Item::Folder(id) => {
                     self.snap.folder(id).map(|f| (id, f.name.clone(), r.depth))
                 }
-                views::Item::Task(_) => None,
+                views::Item::Task(_) | views::Item::Tag(_) => None,
             })
             .collect()
     }

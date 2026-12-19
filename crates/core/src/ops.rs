@@ -5,7 +5,9 @@
 use chrono::{DateTime, NaiveDate, Utc};
 use uuid::Uuid;
 
-use crate::model::TaskStatus;
+use crate::ids::task_tag_id;
+use crate::model::{TaskStatus, TaskTag};
+use crate::order::OrderKey;
 use crate::repeat::spawn_next_occurrence;
 use crate::snapshot::Snapshot;
 
@@ -209,6 +211,73 @@ pub fn restore_tasks(snap: &mut Snapshot, ids: &[Uuid]) -> Result<Changes, OpErr
         }
     }
     Ok(changes)
+}
+
+/// Put a tag on a task, after its other tags. The link id is the same on
+/// every device (domain-model §3.5); a removed link comes back as the same
+/// item. Nothing changes when the task already has the tag.
+pub fn add_tag(
+    snap: &mut Snapshot,
+    task_id: Uuid,
+    tag_id: Uuid,
+    ctx: &OpContext,
+) -> Result<Changes, OpError> {
+    snap.task(task_id).ok_or(OpError::NotFound(task_id))?;
+    snap.tag(tag_id).ok_or(OpError::NotFound(tag_id))?;
+    let mut changes = Changes::default();
+    let id = task_tag_id(task_id, tag_id);
+    if snap.task_tags.get(&id).is_some_and(|l| !l.deleted) {
+        return Ok(changes);
+    }
+    let order = OrderKey::after(snap.links_of(task_id).last().map(|l| &l.order));
+    let link = match snap.task_tags.get(&id) {
+        Some(old) => TaskTag {
+            deleted: false,
+            order,
+            ..old.clone()
+        },
+        None => TaskTag {
+            id,
+            deleted: false,
+            created_at: ctx.now,
+            task_id,
+            tag_id,
+            order,
+        },
+    };
+    snap.insert_task_tag(link);
+    changes.task_tag(id);
+    Ok(changes)
+}
+
+/// Take a tag off a task (the link gets a tombstone).
+pub fn remove_tag(snap: &mut Snapshot, task_id: Uuid, tag_id: Uuid) -> Changes {
+    let mut changes = Changes::default();
+    let id = task_tag_id(task_id, tag_id);
+    if let Some(l) = snap.task_tags.get_mut(&id).filter(|l| !l.deleted) {
+        l.deleted = true;
+        changes.task_tag(id);
+    }
+    changes
+}
+
+/// Remove every link to a tag, for deleting the tag (§9): the tasks stay.
+pub fn unlink_tag(snap: &mut Snapshot, tag_id: Uuid) -> Changes {
+    let mut changes = Changes::default();
+    let mut ids: Vec<Uuid> = snap
+        .task_tags
+        .values()
+        .filter(|l| !l.deleted && l.tag_id == tag_id)
+        .map(|l| l.id)
+        .collect();
+    ids.sort();
+    for id in ids {
+        if let Some(l) = snap.task_tags.get_mut(&id) {
+            l.deleted = true;
+            changes.task_tag(id);
+        }
+    }
+    changes
 }
 
 #[cfg(test)]

@@ -23,6 +23,11 @@ fn titles(m: &Model, p: Perspective) -> Vec<String> {
                 "  ".repeat(r.depth as usize),
                 m.snap.folder(id).unwrap().name
             ),
+            Item::Tag(id) => format!(
+                "{}<{}>",
+                "  ".repeat(r.depth as usize),
+                m.snap.tag(id).unwrap().name
+            ),
         })
         .collect()
 }
@@ -144,4 +149,83 @@ fn inbox_items_turn_into_projects_and_back() {
         titles(&m, Perspective::Inbox),
         ["Plan trip", "  Book flights"]
     );
+}
+
+#[test]
+fn hashtags_in_quick_entry_tag_the_task() {
+    let mut m = model();
+    let deep = m.add_tag("Deep work", None).unwrap();
+    let errands = m.add_tag("Errands", None).unwrap();
+    let a = m
+        .add_from_text(
+            "Fix issue #123 #deep-work  in C# #nope #Errands",
+            Place::Inbox,
+            false,
+            &[],
+        )
+        .unwrap();
+    assert_eq!(m.snap.task(a).unwrap().title, "Fix issue #123 in C# #nope");
+    let tags: Vec<Uuid> = m.tags_of(a).iter().map(|t| t.id).collect();
+    assert_eq!(tags, [deep, errands]);
+    // A tag given by the view comes after the typed ones, once.
+    let b = m
+        .add_from_text("Call #errands", Place::Inbox, false, &[deep, errands])
+        .unwrap();
+    let tags: Vec<Uuid> = m.tags_of(b).iter().map(|t| t.id).collect();
+    assert_eq!(tags, [errands, deep]);
+    assert_eq!(
+        titles(&m, Perspective::Tags),
+        [
+            "<Deep work>",
+            "  Fix issue #123 in C# #nope",
+            "  Call",
+            "<Errands>",
+            "  Fix issue #123 in C# #nope",
+            "  Call"
+        ]
+    );
+}
+
+#[test]
+fn tags_nest_and_refuse_a_cycle() {
+    let mut m = model();
+    let places = m.add_tag("Places", None).unwrap();
+    let office = m.add_tag("Office", None).unwrap();
+    assert!(m.move_tag(office, Some(places)).unwrap());
+    assert!(!m.move_tag(office, Some(places)).unwrap());
+    assert!(matches!(
+        m.move_tag(places, Some(office)),
+        Err(ModelError::Cycle)
+    ));
+    let names: Vec<(String, u32)> = m.tags().into_iter().map(|(_, n, d)| (n, d)).collect();
+    assert_eq!(names, [("Places".into(), 0), ("Office".into(), 1)]);
+
+    // Dropped tags leave the pickers but still name a tag in quick entry.
+    m.edit_tag(office, |t| t.status = TagStatus::Dropped)
+        .unwrap();
+    assert_eq!(m.tags().len(), 1);
+    assert_eq!(m.find_tag("office"), Some(office));
+}
+
+#[test]
+fn deleting_a_tag_keeps_its_tasks_and_child_tags() {
+    let mut m = model();
+    let places = m.add_tag("Places", None).unwrap();
+    let office = m.add_tag("Office", Some(places)).unwrap();
+    let a = m.add_task("a", Place::Inbox, false).unwrap();
+    m.tag_task(a, places).unwrap();
+    m.tag_task(a, office).unwrap();
+    m.delete_tag(places).unwrap();
+    assert!(m.snap.tag(places).is_none());
+    assert_eq!(m.snap.tag(office).unwrap().parent_id, None);
+    let tags: Vec<Uuid> = m.tags_of(a).iter().map(|t| t.id).collect();
+    assert_eq!(tags, [office]);
+    assert_eq!(titles(&m, Perspective::Inbox), ["a"]);
+
+    m.untag_task(a, office).unwrap();
+    assert!(m.tags_of(a).is_empty());
+    // Stored, not just in memory.
+    m.reload().unwrap();
+    assert!(m.tags_of(a).is_empty());
+    assert!(m.snap.tag(places).is_none());
 }

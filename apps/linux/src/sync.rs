@@ -148,7 +148,7 @@ mod tests {
             .rows()
             .map(|r| match r.item {
                 focusflow_core::views::Item::Task(id) => m.snap.task(id).unwrap().title.clone(),
-                focusflow_core::views::Item::Folder(_) => unreachable!(),
+                _ => unreachable!(),
             })
             .collect()
     }
@@ -181,6 +181,30 @@ mod tests {
         sa.run(&mut a).unwrap();
         assert_eq!(inbox(&a), inbox(&b));
         assert_eq!(inbox(&a).len(), 2);
+
+        // Tags put on one task on both devices at once: both stay.
+        let task = a
+            .snap
+            .live_tasks()
+            .find(|t| t.title == "from laptop")
+            .unwrap()
+            .id;
+        let office = a.add_tag("Office", None).unwrap();
+        sa.run(&mut a).unwrap();
+        sb.run(&mut b).unwrap();
+        a.tag_task(task, office).unwrap();
+        let phone = b.add_tag("Phone", None).unwrap();
+        b.tag_task(task, phone).unwrap();
+        sa.run(&mut a).unwrap();
+        sb.run(&mut b).unwrap();
+        sa.run(&mut a).unwrap();
+        let names = |m: &Model| -> Vec<String> {
+            let mut v: Vec<String> = m.tags_of(task).iter().map(|t| t.name.clone()).collect();
+            v.sort();
+            v
+        };
+        assert_eq!(names(&a), ["Office", "Phone"]);
+        assert_eq!(names(&b), ["Office", "Phone"]);
 
         // The folder setting survives a restart.
         let again = Sync::new(&a, meta()).unwrap();

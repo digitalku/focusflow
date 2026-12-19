@@ -3,9 +3,10 @@
 
 use chrono::NaiveDate;
 use focusflow_core::compute::{Kind, Status};
-use focusflow_core::model::TaskStatus;
+use focusflow_core::model::{TagStatus, TaskStatus};
 use focusflow_core::views::{self, Group, Item, View};
 use focusflow_store::DeletedTask;
+use gtk::glib;
 use gtk::prelude::*;
 use uuid::Uuid;
 
@@ -21,6 +22,15 @@ pub enum RowData {
         has_children: bool,
         expanded: bool,
         dropped: bool,
+    },
+    Tag {
+        id: Uuid,
+        name: String,
+        depth: u32,
+        has_children: bool,
+        expanded: bool,
+        status: TagStatus,
+        color: Option<String>,
     },
     Task(TaskRow),
     Deleted {
@@ -51,6 +61,8 @@ pub struct TaskRow {
     pub due: Option<(String, DueClass)>,
     /// Shown while the task is deferred.
     pub starts: Option<String>,
+    /// Name and color of each tag, in the task's order.
+    pub tags: Vec<(String, Option<String>)>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -117,7 +129,7 @@ pub fn rows_for(
                 hide_below = None;
             }
             let id = match r.item {
-                Item::Folder(id) | Item::Task(id) => id,
+                Item::Folder(id) | Item::Tag(id) | Item::Task(id) => id,
             };
             let expanded = !collapsed.contains(&id);
             if r.has_children && !expanded {
@@ -133,6 +145,18 @@ pub fn rows_for(
                         has_children: r.has_children,
                         expanded,
                         dropped: f.status == focusflow_core::model::FolderStatus::Dropped,
+                    });
+                }
+                Item::Tag(id) => {
+                    let Some(t) = m.snap.tag(id) else { continue };
+                    out.push(RowData::Tag {
+                        id,
+                        name: t.name.clone(),
+                        depth: r.depth,
+                        has_children: r.has_children,
+                        expanded,
+                        status: t.status,
+                        color: t.color.clone(),
                     });
                 }
                 Item::Task(id) => {
@@ -211,6 +235,11 @@ pub fn task_row(
         context,
         due,
         starts,
+        tags: m
+            .tags_of(id)
+            .into_iter()
+            .map(|t| (t.name.clone(), t.color.clone()))
+            .collect(),
     })
 }
 
@@ -247,6 +276,22 @@ pub enum RowAction {
     Expand(Uuid),
     Restore(Uuid),
 }
+
+/// `#rrggbb`, the only color form stored (the Laravel app used it too).
+pub fn valid_color(c: &str) -> bool {
+    c.len() == 7 && c.starts_with('#') && c[1..].chars().all(|h| h.is_ascii_hexdigit())
+}
+
+/// A dot in the tag's color, as Pango markup, or nothing.
+pub fn color_dot(color: Option<&str>) -> String {
+    match color.filter(|c| valid_color(c)) {
+        Some(c) => format!("<span foreground=\"{c}\">●</span> "),
+        None => String::new(),
+    }
+}
+
+/// How many tags a row shows before "+N".
+const TAGS_SHOWN: usize = 3;
 
 fn pill(text: &str, class: &str) -> gtk::Label {
     let l = gtk::Label::new(Some(text));
@@ -294,6 +339,38 @@ pub fn make_widget(row: &RowData, act: std::rc::Rc<dyn Fn(RowAction)>) -> gtk::W
                 line.append(&pill("Dropped", "ff-muted"));
             } else {
                 line.append(&l);
+            }
+        }
+        RowData::Tag {
+            id,
+            name,
+            depth,
+            has_children,
+            expanded,
+            status,
+            color,
+        } => {
+            line.set_margin_start(6 + 20 * *depth as i32);
+            line.append(&expander_button(*id, *has_children, *expanded, &act));
+            line.append(&gtk::Image::from_icon_name("ff-tag-symbolic"));
+            let l = gtk::Label::new(None);
+            l.set_markup(&format!(
+                "{}{}",
+                color_dot(color.as_deref()),
+                glib::markup_escape_text(name)
+            ));
+            l.set_xalign(0.0);
+            l.set_hexpand(true);
+            l.set_ellipsize(gtk::pango::EllipsizeMode::End);
+            l.add_css_class("heading");
+            if *status != TagStatus::Active {
+                l.add_css_class("dim-label");
+            }
+            line.append(&l);
+            match status {
+                TagStatus::OnHold => line.append(&pill("On hold", "ff-muted")),
+                TagStatus::Dropped => line.append(&pill("Dropped", "ff-muted")),
+                TagStatus::Active => {}
             }
         }
         RowData::Task(t) => {
@@ -352,6 +429,21 @@ pub fn make_widget(row: &RowData, act: std::rc::Rc<dyn Fn(RowAction)>) -> gtk::W
             }
             line.append(&text);
 
+            for (name, color) in t.tags.iter().take(TAGS_SHOWN) {
+                let p = pill("", "ff-tag");
+                p.set_markup(&format!(
+                    "{}{}",
+                    color_dot(color.as_deref()),
+                    glib::markup_escape_text(name)
+                ));
+                line.append(&p);
+            }
+            if t.tags.len() > TAGS_SHOWN {
+                let more = pill(&format!("+{}", t.tags.len() - TAGS_SHOWN), "ff-tag");
+                let names: Vec<&str> = t.tags.iter().map(|(n, _)| n.as_str()).collect();
+                more.set_tooltip_text(Some(&names.join(", ")));
+                line.append(&more);
+            }
             if t.on_hold {
                 line.append(&pill("On hold", "ff-muted"));
             }
@@ -439,5 +531,18 @@ mod tests {
         assert_eq!(short_date(d(2026, 12, 17), today), "Yesterday");
         assert_eq!(short_date(d(2026, 12, 25), today), "25 Dec");
         assert_eq!(short_date(d(2027, 1, 2), today), "2 Jan 2027");
+    }
+
+    #[test]
+    fn colors() {
+        assert!(valid_color("#6366f1"));
+        assert!(!valid_color("6366f1"));
+        assert!(!valid_color("#63\"/><b>"));
+        assert_eq!(color_dot(None), "");
+        assert_eq!(color_dot(Some("red")), "");
+        assert_eq!(
+            color_dot(Some("#ABCDEF")),
+            "<span foreground=\"#ABCDEF\">●</span> "
+        );
     }
 }

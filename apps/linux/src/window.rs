@@ -9,9 +9,10 @@ use std::time::{Duration, Instant};
 
 use adw::prelude::*;
 use focusflow_core::compute::Kind;
+use focusflow_core::model::Energy;
 use focusflow_core::model::{Task, TaskStatus};
 use focusflow_core::ops::Outcome;
-use focusflow_core::views::{Perspective, Toggles};
+use focusflow_core::views::{EnergyFilter, Filter, Item, Perspective, Toggles, View};
 use focusflow_store::Store;
 use focusflow_sync::{ConnectChoice, DeviceMeta, SyncOutcome};
 use gtk::{gdk, gio, glib};
@@ -40,9 +41,10 @@ pub enum Nav {
 pub enum Selection {
     Task(Uuid),
     Folder(Uuid),
+    Tag(Uuid),
 }
 
-const NAV: [(Nav, &str, &str); 8] = [
+const NAV: [(Nav, &str, &str); 9] = [
     (
         Nav::Perspective(Perspective::Inbox),
         "Inbox",
@@ -52,6 +54,11 @@ const NAV: [(Nav, &str, &str); 8] = [
         Nav::Perspective(Perspective::Projects),
         "Projects",
         "folder-symbolic",
+    ),
+    (
+        Nav::Perspective(Perspective::Tags),
+        "Tags",
+        "ff-tag-symbolic",
     ),
     (
         Nav::Perspective(Perspective::Forecast),
@@ -104,6 +111,10 @@ pub struct Ui {
     show_completed: gtk::CheckButton,
     show_waiting: gtk::CheckButton,
     toggles_button: gtk::MenuButton,
+    filter_button: gtk::MenuButton,
+    filter_energy: gtk::DropDown,
+    filter_tags: gtk::Box,
+    filter_clear: gtk::Button,
     sync_button: gtk::Button,
     banner: adw::Banner,
 }
@@ -117,6 +128,8 @@ pub struct App {
     pub inspector: Inspector,
     nav: Cell<Nav>,
     toggles: RefCell<HashMap<Perspective, Toggles>>,
+    /// The quick filter (domain-model §3.6): stays while switching views.
+    filter: RefCell<Filter>,
     search: RefCell<String>,
     collapsed: RefCell<HashSet<Uuid>>,
     rows: RefCell<Vec<RowData>>,
@@ -156,6 +169,7 @@ impl App {
             inspector,
             nav: Cell::new(Nav::Perspective(Perspective::Inbox)),
             toggles: RefCell::new(HashMap::new()),
+            filter: RefCell::new(Filter::default()),
             search: RefCell::new(String::new()),
             collapsed: RefCell::new(HashSet::new()),
             rows: RefCell::new(Vec::new()),
@@ -278,6 +292,41 @@ impl App {
         self.ui.toasts.add_toast(toast);
     }
 
+    /// Delete a tag after asking: it comes off its tasks, and tags are not
+    /// kept in Recently deleted.
+    pub fn delete_tag(self: &Rc<Self>, id: Uuid) {
+        let (name, uses) = {
+            let m = self.model.borrow();
+            let Some(t) = m.snap.tag(id) else { return };
+            let uses = m
+                .snap
+                .task_tags
+                .values()
+                .filter(|l| !l.deleted && l.tag_id == id && m.snap.task(l.task_id).is_some())
+                .count();
+            (t.name.clone(), uses)
+        };
+        let body = match uses {
+            0 => "No task has this tag.".to_string(),
+            1 => "It comes off 1 task. The task stays.".to_string(),
+            n => format!("It comes off {n} tasks. The tasks stay."),
+        };
+        let dialog = adw::AlertDialog::new(Some(&format!("Delete tag “{name}”?")), Some(&body));
+        dialog.add_response("cancel", "Cancel");
+        dialog.add_response("delete", "Delete");
+        dialog.set_response_appearance("delete", adw::ResponseAppearance::Destructive);
+        dialog.set_default_response(Some("cancel"));
+        dialog.set_close_response("cancel");
+        let me = self.clone();
+        dialog.connect_response(None, move |_, response| {
+            if response == "delete" {
+                me.inspector.discard_text();
+                me.act(|m| m.delete_tag(id));
+            }
+        });
+        dialog.present(Some(&self.ui.window));
+    }
+
     fn selected_task(&self) -> Option<Uuid> {
         match self.inspector.current() {
             Some(Selection::Task(id)) => Some(id),
@@ -285,8 +334,32 @@ impl App {
         }
     }
 
-    /// Where a new task goes from the current view and selection.
-    fn place_for_new(&self) -> (Place, bool) {
+    /// Where a new task goes from the current view and selection, whether it
+    /// is flagged, and its tags.
+    fn place_for_new(&self) -> (Place, bool, Vec<Uuid>) {
+        let (place, flagged) = self.place_and_flag();
+        (place, flagged, self.tag_for_new().into_iter().collect())
+    }
+
+    /// In Tags, the selected tag or the tag the selected task is listed under.
+    fn tag_for_new(&self) -> Option<Uuid> {
+        if self.nav.get() != Nav::Perspective(Perspective::Tags) {
+            return None;
+        }
+        let rows = self.rows.borrow();
+        let i = self.ui.selection.selected() as usize;
+        let depth = match rows.get(i)? {
+            RowData::Tag { id, .. } => return Some(*id),
+            RowData::Task(t) => t.depth,
+            _ => return None,
+        };
+        rows[..i].iter().rev().find_map(|r| match r {
+            RowData::Tag { id, depth: d, .. } if *d < depth => Some(*id),
+            _ => None,
+        })
+    }
+
+    fn place_and_flag(&self) -> (Place, bool) {
         match self.nav.get() {
             Nav::Perspective(Perspective::Projects) => {
                 let m = self.model.borrow();
@@ -310,8 +383,8 @@ impl App {
         if text.is_empty() {
             return;
         }
-        let (place, flagged) = self.place_for_new();
-        if let Some(id) = self.act(|m| m.add_task(&text, place, flagged)) {
+        let (place, flagged, tags) = self.place_for_new();
+        if let Some(id) = self.act(|m| m.add_from_text(&text, place, flagged, &tags)) {
             self.ui.quick_add.set_text("");
             self.select(Selection::Task(id));
         }
@@ -341,6 +414,7 @@ impl App {
     fn selected_folder(&self) -> Option<Uuid> {
         match self.inspector.current() {
             Some(Selection::Folder(id)) => Some(id),
+            Some(Selection::Tag(_)) => None,
             Some(Selection::Task(id)) => {
                 let m = self.model.borrow();
                 let s = m.computed.get(id)?;
@@ -377,8 +451,26 @@ impl App {
         });
     }
 
+    fn new_tag(self: &Rc<Self>) {
+        let parent = match self.inspector.current() {
+            Some(Selection::Tag(id)) => Some(id),
+            _ => None,
+        };
+        self.ask_name("New tag", move |me, name| {
+            me.go(Nav::Perspective(Perspective::Tags));
+            if let Some(id) = me.act(|m| m.add_tag(&name, parent)) {
+                me.select(Selection::Tag(id));
+            }
+        });
+    }
+
     // -----------------------------------------------------------------------
     // Drawing
+
+    /// A perspective as the list shows it: toggles, then the quick filter.
+    fn view_of(&self, m: &Model, p: Perspective) -> View {
+        m.narrow(m.view(p, self.toggles_for(p)), &self.filter.borrow())
+    }
 
     fn toggles_for(&self, p: Perspective) -> Toggles {
         self.toggles.borrow().get(&p).copied().unwrap_or_default()
@@ -429,7 +521,7 @@ impl App {
             } else {
                 match nav {
                     Nav::Perspective(p) => {
-                        let view = m.view(p, self.toggles_for(p));
+                        let view = self.view_of(&m, p);
                         (
                             rows::rows_for(
                                 &m,
@@ -450,14 +542,22 @@ impl App {
                 }
             }
         };
+        let filtered =
+            !searching && nav != Nav::RecentlyDeleted && !self.filter.borrow().is_empty();
+        let count = match rows.iter().filter(|r| r.task_id().is_some()).count() {
+            0 => String::new(),
+            1 => "1 item".into(),
+            n => format!("{n} items"),
+        };
         self.ui.title.set_title(&title);
-        self.ui.title.set_subtitle(
-            &match rows.iter().filter(|r| r.task_id().is_some()).count() {
-                0 => String::new(),
-                1 => "1 item".into(),
-                n => format!("{n} items"),
-            },
-        );
+        self.ui
+            .title
+            .set_subtitle(&match (filtered, count.is_empty()) {
+                (true, true) => "Filtered".to_string(),
+                (true, false) => format!("Filtered · {count}"),
+                (false, _) => count,
+            });
+        self.update_filter_ui(nav, searching);
         self.update_toggles_ui(nav, searching);
         self.update_counts();
         self.set_rows(rows);
@@ -469,6 +569,11 @@ impl App {
         if empty {
             let (t, d) = if searching {
                 ("No matches", "Nothing has that in its title or note.")
+            } else if filtered {
+                (
+                    "Nothing matches the filter",
+                    "Clear the filter to see everything.",
+                )
             } else {
                 match nav {
                     Nav::Perspective(Perspective::Inbox) => {
@@ -477,6 +582,10 @@ impl App {
                     Nav::RecentlyDeleted => {
                         ("Nothing deleted", "Deleted tasks stay here for 30 days.")
                     }
+                    Nav::Perspective(Perspective::Tags) => (
+                        "No tags yet",
+                        "Create one with New Tag, or from a task's Tags in the inspector.",
+                    ),
                     _ => ("Nothing here", "Use the view options to show more."),
                 }
             };
@@ -504,6 +613,7 @@ impl App {
         match sel {
             Selection::Task(id) => m.snap.task(id).is_some(),
             Selection::Folder(id) => m.snap.folder(id).is_some(),
+            Selection::Tag(id) => m.snap.tag(id).is_some(),
         }
     }
 
@@ -513,10 +623,11 @@ impl App {
             return None;
         };
         let m = self.model.borrow();
-        let view = m.view(p, self.toggles_for(p));
+        let view = self.view_of(&m, p);
         view.rows().position(|r| match (r.item, sel) {
-            (focusflow_core::views::Item::Task(a), Selection::Task(b))
-            | (focusflow_core::views::Item::Folder(a), Selection::Folder(b)) => a == b,
+            (Item::Task(a), Selection::Task(b))
+            | (Item::Folder(a), Selection::Folder(b))
+            | (Item::Tag(a), Selection::Tag(b)) => a == b,
             _ => false,
         })
     }
@@ -524,7 +635,8 @@ impl App {
     fn index_of(&self, sel: Selection) -> Option<usize> {
         self.rows.borrow().iter().position(|r| match (r, sel) {
             (RowData::Task(t), Selection::Task(id)) => t.id == id,
-            (RowData::Folder { id: f, .. }, Selection::Folder(id)) => *f == id,
+            (RowData::Folder { id: f, .. }, Selection::Folder(id))
+            | (RowData::Tag { id: f, .. }, Selection::Tag(id)) => *f == id,
             _ => false,
         })
     }
@@ -656,6 +768,90 @@ impl App {
         }
     }
 
+    /// The filter button: off where it does not apply, highlighted when set.
+    /// Tags deleted since are dropped from the filter.
+    fn update_filter_ui(&self, nav: Nav, searching: bool) {
+        {
+            let m = self.model.borrow();
+            self.filter
+                .borrow_mut()
+                .tags
+                .retain(|t| m.snap.tag(*t).is_some());
+        }
+        let applies = !searching && nav != Nav::RecentlyDeleted;
+        self.ui.filter_button.set_sensitive(applies);
+        let on = !self.filter.borrow().is_empty();
+        if on {
+            self.ui.filter_button.add_css_class("suggested-action");
+        } else {
+            self.ui.filter_button.remove_css_class("suggested-action");
+        }
+        self.ui.filter_clear.set_sensitive(on);
+    }
+
+    /// Fill the filter popover from the model and the current filter.
+    fn fill_filter(self: &Rc<Self>) {
+        let filter = self.filter.borrow().clone();
+        self.refreshing.set(true);
+        self.ui.filter_energy.set_selected(match filter.energy {
+            None => 0,
+            Some(EnergyFilter::NotSet) => 1,
+            Some(EnergyFilter::Is(Energy::Low)) => 2,
+            Some(EnergyFilter::Is(Energy::Medium)) => 3,
+            Some(EnergyFilter::Is(Energy::High)) => 4,
+        });
+        self.refreshing.set(false);
+        let tags_box = &self.ui.filter_tags;
+        while let Some(c) = tags_box.first_child() {
+            tags_box.remove(&c);
+        }
+        let tags = self.model.borrow().tags();
+        if tags.is_empty() {
+            let l = gtk::Label::new(Some("No tags yet"));
+            l.add_css_class("dim-label");
+            l.set_xalign(0.0);
+            tags_box.append(&l);
+        }
+        for (id, name, depth) in tags {
+            let check = gtk::CheckButton::with_label(&name);
+            check.set_margin_start(20 * depth as i32);
+            check.set_active(filter.tags.contains(&id));
+            let weak = Rc::downgrade(self);
+            check.connect_toggled(move |c| {
+                let Some(me) = weak.upgrade() else { return };
+                {
+                    let mut f = me.filter.borrow_mut();
+                    f.tags.retain(|t| *t != id);
+                    if c.is_active() {
+                        f.tags.push(id);
+                    }
+                }
+                me.refresh();
+            });
+            tags_box.append(&check);
+        }
+    }
+
+    fn filter_energy_changed(self: &Rc<Self>) {
+        if self.refreshing.get() {
+            return;
+        }
+        self.filter.borrow_mut().energy = match self.ui.filter_energy.selected() {
+            1 => Some(EnergyFilter::NotSet),
+            2 => Some(EnergyFilter::Is(Energy::Low)),
+            3 => Some(EnergyFilter::Is(Energy::Medium)),
+            4 => Some(EnergyFilter::Is(Energy::High)),
+            _ => None,
+        };
+        self.refresh();
+    }
+
+    fn clear_filter(self: &Rc<Self>) {
+        self.filter.replace(Filter::default());
+        self.fill_filter();
+        self.refresh();
+    }
+
     fn select(self: &Rc<Self>, sel: Selection) {
         if let Some(i) = self.index_of(sel) {
             self.ui.selection.set_selected(i as u32);
@@ -675,6 +871,7 @@ impl App {
         let sel = self.rows.borrow().get(i as usize).and_then(|r| match r {
             RowData::Task(t) => Some(Selection::Task(t.id)),
             RowData::Folder { id, .. } => Some(Selection::Folder(*id)),
+            RowData::Tag { id, .. } => Some(Selection::Tag(*id)),
             _ => None,
         });
         self.inspector.load(self, sel);
@@ -1113,9 +1310,11 @@ impl App {
             ("x or Space", "Complete or mark incomplete"),
             ("f", "Flag or unflag"),
             ("w", "Waiting or not"),
+            ("t", "Add a tag"),
             ("Delete", "Delete (kept 30 days in Recently deleted)"),
             ("Escape", "Close search, clear the selection"),
-            ("Ctrl+1 … Ctrl+8", "Go to a perspective"),
+            ("Ctrl+1 … Ctrl+9", "Go to a perspective"),
+            ("#name in a new task", "Put an existing tag on it"),
             ("Ctrl+R", "Sync now"),
             ("Ctrl+,", "Preferences"),
         ];
@@ -1210,6 +1409,12 @@ impl App {
                     self.act(|m| m.set_waiting(id, !on));
                 }
             }
+            gdk::Key::t => {
+                if task.is_some() {
+                    self.ui.split.set_show_sidebar(true);
+                    self.inspector.pick_tag();
+                }
+            }
             gdk::Key::Delete | gdk::Key::KP_Delete => {
                 if let Some(id) = task {
                     self.move_selection(1);
@@ -1280,6 +1485,7 @@ fn build_ui(app: &adw::Application) -> Ui {
     add_menu.append(Some("New _Task"), Some("win.new-task"));
     add_menu.append(Some("New _Project"), Some("win.new-project"));
     add_menu.append(Some("New _Folder"), Some("win.new-folder"));
+    add_menu.append(Some("New Ta_g"), Some("win.new-tag"));
     let add_button = adw::SplitButton::builder()
         .icon_name("list-add-symbolic")
         .menu_model(&add_menu)
@@ -1301,6 +1507,37 @@ fn build_ui(app: &adw::Application) -> Ui {
         .tooltip_text("View options")
         .build();
 
+    let filter_energy = gtk::DropDown::from_strings(&[
+        "Any energy",
+        "Energy not set",
+        "Low energy",
+        "Medium energy",
+        "High energy",
+    ]);
+    let filter_tags = gtk::Box::new(gtk::Orientation::Vertical, 2);
+    let filter_clear = gtk::Button::with_label("Clear filter");
+    let filter_box = gtk::Box::new(gtk::Orientation::Vertical, 8);
+    let tags_title = gtk::Label::new(Some("Tags (any of)"));
+    tags_title.add_css_class("heading");
+    tags_title.set_xalign(0.0);
+    filter_box.append(&filter_energy);
+    filter_box.append(&tags_title);
+    filter_box.append(
+        &gtk::ScrolledWindow::builder()
+            .child(&filter_tags)
+            .hscrollbar_policy(gtk::PolicyType::Never)
+            .propagate_natural_height(true)
+            .max_content_height(360)
+            .min_content_width(220)
+            .build(),
+    );
+    filter_box.append(&filter_clear);
+    let filter_button = gtk::MenuButton::builder()
+        .icon_name("ff-filter-symbolic")
+        .popover(&gtk::Popover::builder().child(&filter_box).build())
+        .tooltip_text("Filter by tag and energy")
+        .build();
+
     let search_button = gtk::ToggleButton::builder()
         .icon_name("edit-find-symbolic")
         .tooltip_text("Search (/)")
@@ -1317,6 +1554,7 @@ fn build_ui(app: &adw::Application) -> Ui {
     header.pack_end(&sync_button);
     header.pack_end(&search_button);
     header.pack_end(&toggles_button);
+    header.pack_end(&filter_button);
 
     let search_entry = gtk::SearchEntry::builder()
         .placeholder_text("Search titles and notes")
@@ -1450,6 +1688,10 @@ fn build_ui(app: &adw::Application) -> Ui {
         show_completed,
         show_waiting,
         toggles_button,
+        filter_button,
+        filter_energy,
+        filter_tags,
+        filter_clear,
         sync_button,
         banner,
     }
@@ -1519,6 +1761,30 @@ fn connect(app: &Rc<App>) {
         });
     }
 
+    // Quick filter
+    {
+        if let Some(popover) = ui.filter_button.popover() {
+            let weak = Rc::downgrade(app);
+            popover.connect_show(move |_| {
+                if let Some(me) = weak.upgrade() {
+                    me.fill_filter();
+                }
+            });
+        }
+        let weak = Rc::downgrade(app);
+        ui.filter_energy.connect_selected_notify(move |_| {
+            if let Some(me) = weak.upgrade() {
+                me.filter_energy_changed();
+            }
+        });
+        let weak = Rc::downgrade(app);
+        ui.filter_clear.connect_clicked(move |_| {
+            if let Some(me) = weak.upgrade() {
+                me.clear_filter();
+            }
+        });
+    }
+
     // Search
     {
         let weak = Rc::downgrade(app);
@@ -1551,7 +1817,7 @@ fn connect(app: &Rc<App>) {
     }
 
     // Window actions
-    let actions: [(&str, AppAction); 4] = [
+    let actions: [(&str, AppAction); 5] = [
         (
             "new-task",
             Box::new(|me| {
@@ -1560,6 +1826,7 @@ fn connect(app: &Rc<App>) {
         ),
         ("new-project", Box::new(|me| me.new_project())),
         ("new-folder", Box::new(|me| me.new_folder())),
+        ("new-tag", Box::new(|me| me.new_tag())),
         (
             "sync",
             Box::new(|me| {

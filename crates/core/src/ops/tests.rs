@@ -255,3 +255,57 @@ fn delete_takes_the_subtree_and_restore_brings_it_back() {
         Err(OpError::NotFound(Uuid::nil()))
     );
 }
+
+#[test]
+fn tags_are_added_after_the_others_and_come_back_as_the_same_link() {
+    let mut k = Kit::new();
+    let a = k.action(None, "a");
+    let office = k.tag("Office", None, TagStatus::Active);
+    let phone = k.tag("Phone", None, TagStatus::Active);
+
+    let c = add_tag(&mut k.snap, a, office, &ctx()).unwrap();
+    assert_eq!(c.task_tags, vec![task_tag_id(a, office)]);
+    add_tag(&mut k.snap, a, phone, &ctx()).unwrap();
+    let tags = |k: &Kit| -> Vec<Uuid> { k.snap.links_of(a).iter().map(|l| l.tag_id).collect() };
+    assert_eq!(tags(&k), vec![office, phone]);
+    // Already there: nothing to write.
+    assert!(add_tag(&mut k.snap, a, office, &ctx()).unwrap().is_empty());
+
+    let c = remove_tag(&mut k.snap, a, office);
+    assert_eq!(c.task_tags, vec![task_tag_id(a, office)]);
+    assert_eq!(tags(&k), vec![phone]);
+    assert!(remove_tag(&mut k.snap, a, office).is_empty());
+
+    // Added again: the same link, now last, created_at kept.
+    let created = k.snap.task_tags[&task_tag_id(a, office)].created_at;
+    add_tag(&mut k.snap, a, office, &ctx()).unwrap();
+    assert_eq!(tags(&k), vec![phone, office]);
+    assert_eq!(
+        k.snap.task_tags[&task_tag_id(a, office)].created_at,
+        created
+    );
+
+    assert_eq!(
+        add_tag(&mut k.snap, a, Uuid::nil(), &ctx()),
+        Err(OpError::NotFound(Uuid::nil()))
+    );
+}
+
+#[test]
+fn unlinking_a_tag_keeps_the_tasks() {
+    let mut k = Kit::new();
+    let a = k.action(None, "a");
+    let b = k.action(None, "b");
+    let office = k.tag("Office", None, TagStatus::Active);
+    let home = k.tag("Home", None, TagStatus::Active);
+    k.link(a, office);
+    k.link(b, office);
+    k.link(b, home);
+
+    let c = unlink_tag(&mut k.snap, office);
+    assert_eq!(c.task_tags.len(), 2);
+    assert!(c.tasks.is_empty());
+    assert!(k.snap.links_of(a).is_empty());
+    assert_eq!(k.snap.links_of(b)[0].tag_id, home);
+    assert!(k.snap.task(a).is_some());
+}

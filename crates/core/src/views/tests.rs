@@ -1,6 +1,6 @@
 use super::*;
 use crate::compute::{Context, compute};
-use crate::model::{FolderStatus, ProjectType, TaskStatus};
+use crate::model::{Energy, FolderStatus, ProjectType, TagStatus, TaskStatus};
 use crate::testkit::{Kit, d, ts};
 
 const TODAY: (i32, u32, u32) = (2026, 12, 18);
@@ -12,6 +12,10 @@ fn today() -> NaiveDate {
 /// Titles with two spaces of indent per depth, sections separated by their
 /// group name.
 fn show(k: &Kit, p: Perspective, toggles: Toggles) -> Vec<String> {
+    show_filtered(k, p, toggles, &Filter::default())
+}
+
+fn show_filtered(k: &Kit, p: Perspective, toggles: Toggles, filter: &Filter) -> Vec<String> {
     let computed = compute(
         &k.snap,
         &Context {
@@ -21,7 +25,7 @@ fn show(k: &Kit, p: Perspective, toggles: Toggles) -> Vec<String> {
     );
     let index = TreeIndex::build(&k.snap);
     let ctx = Ctx::new(&k.snap, &computed, &index, today());
-    render(&k.snap, &build(&ctx, p, toggles))
+    render(&k.snap, &narrow(&ctx, build(&ctx, p, toggles), filter))
 }
 
 fn render(snap: &Snapshot, view: &View) -> Vec<String> {
@@ -33,6 +37,7 @@ fn render(snap: &Snapshot, view: &View) -> Vec<String> {
         for r in &s.rows {
             let name = match r.item {
                 Item::Folder(f) => format!("[{}]", snap.folder(f).unwrap().name),
+                Item::Tag(t) => format!("<{}>", snap.tag(t).unwrap().name),
                 Item::Task(t) => snap.task(t).unwrap().title.clone(),
             };
             out.push(format!("{}{}", "  ".repeat(r.depth as usize), name));
@@ -306,4 +311,131 @@ fn search_matches_every_word_in_title_or_note() {
         ["Call the Bank"]
     );
     assert!(search(&ctx, "  ").is_empty());
+}
+
+#[test]
+fn tags_show_the_tag_tree_with_each_tags_actions() {
+    let mut k = Kit::new();
+    let places = k.tag("Places", None, TagStatus::Active);
+    let office = k.tag("Office", Some(places), TagStatus::Active);
+    let people = k.tag("People", None, TagStatus::Active);
+    let old = k.tag("Old", None, TagStatus::Dropped);
+    let p = k.project("P", ProjectType::Parallel);
+    let print = k.action(Some(p), "Print forms");
+    let staple = k.action(Some(print), "Staple");
+    let call = k.action(None, "Call Budi");
+    let done = k.action(None, "Done thing");
+    k.t(done).status = TaskStatus::Completed;
+    k.link(print, office);
+    k.link(staple, office); // shown once, under its tagged parent
+    k.link(call, people);
+    k.link(call, office); // a task with two tags is under both
+    k.link(done, people);
+    k.link(call, old);
+    // Order keys: Places, Office, People, Old were all made with the same key,
+    // so they sort by id (creation order here).
+    assert_eq!(
+        show(&k, Perspective::Tags, NONE),
+        [
+            "<Places>",
+            "  <Office>",
+            "    Print forms",
+            "      Staple",
+            "    Call Budi",
+            "<People>",
+            "  Call Budi",
+        ]
+    );
+    // Dropped tags and completed tasks come with "show completed".
+    let all = show(&k, Perspective::Tags, ALL);
+    assert!(all.contains(&"  Done thing".to_string()));
+    assert_eq!(all.last().unwrap(), "  Call Budi");
+    assert!(all.contains(&"<Old>".to_string()));
+}
+
+#[test]
+fn tag_tree_rows_know_their_children() {
+    let mut k = Kit::new();
+    let places = k.tag("Places", None, TagStatus::Active);
+    k.tag("Office", Some(places), TagStatus::Active);
+    k.tag("Empty", None, TagStatus::Active);
+    let computed = compute(
+        &k.snap,
+        &Context {
+            today: today(),
+            due_soon_days: 2,
+        },
+    );
+    let index = TreeIndex::build(&k.snap);
+    let ctx = Ctx::new(&k.snap, &computed, &index, today());
+    let v = build(&ctx, Perspective::Tags, NONE);
+    let kids: Vec<bool> = v.rows().map(|r| r.has_children).collect();
+    assert_eq!(kids, [true, false, false]);
+}
+
+#[test]
+fn the_quick_filter_keeps_matches_with_their_context_and_steps() {
+    let mut k = Kit::new();
+    let places = k.tag("Places", None, TagStatus::Active);
+    let office = k.tag("Office", Some(places), TagStatus::Active);
+    let f = k.folder("Work", None, FolderStatus::Active);
+    let p = k.project("P", ProjectType::Parallel);
+    k.t(p).folder_id = Some(f);
+    let a = k.action(Some(p), "a");
+    let a1 = k.action(Some(a), "a1");
+    k.action(Some(a1), "a11");
+    k.action(Some(p), "b");
+    let c = k.action(Some(p), "c");
+    let c1 = k.action(Some(c), "c1");
+    k.action(Some(c), "c2");
+    k.action(None, "inbox");
+    k.link(a1, office);
+    k.link(c1, office);
+    k.t(c).energy = Some(Energy::Low);
+
+    // Filtering by the parent tag includes its child tags.
+    let by_tag = Filter {
+        tags: vec![places],
+        energy: None,
+    };
+    assert_eq!(
+        show_filtered(&k, Perspective::Projects, NONE, &by_tag),
+        [
+            "[Work]",
+            "  P",
+            "    a",
+            "      a1",
+            "        a11",
+            "    c",
+            "      c1"
+        ]
+    );
+    assert!(show_filtered(&k, Perspective::Inbox, NONE, &by_tag).is_empty());
+
+    // Energy is the effective one: c's steps follow c.
+    let low = Filter {
+        tags: vec![],
+        energy: Some(EnergyFilter::Is(Energy::Low)),
+    };
+    assert_eq!(
+        show_filtered(&k, Perspective::Projects, NONE, &low),
+        ["[Work]", "  P", "    c", "      c1", "      c2"]
+    );
+    // Both: tag and energy.
+    let both = Filter {
+        tags: vec![office],
+        energy: Some(EnergyFilter::Is(Energy::Low)),
+    };
+    assert_eq!(
+        show_filtered(&k, Perspective::Projects, NONE, &both),
+        ["[Work]", "  P", "    c", "      c1"]
+    );
+    let unset = Filter {
+        tags: vec![],
+        energy: Some(EnergyFilter::NotSet),
+    };
+    assert_eq!(
+        show_filtered(&k, Perspective::Inbox, NONE, &unset),
+        ["inbox"]
+    );
 }

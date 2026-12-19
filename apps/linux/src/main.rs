@@ -32,9 +32,13 @@ const CSS: &str = r#"
 .ff-section { opacity: 0.8; }
 .ff-expander { min-width: 24px; min-height: 24px; padding: 0; }
 .ff-note { font-size: 0.95em; }
+.ff-tag { background: alpha(currentColor, 0.06); opacity: 0.85; }
+.ff-chips { margin: 6px 12px; }
 "#;
 
 fn main() -> glib::ExitCode {
+    gtk::gio::resources_register_include!("focusflow.gresource")
+        .expect("the bundled resources are valid");
     let mut flags = gtk::gio::ApplicationFlags::empty();
     // A second data folder means a second, separate instance (e.g. to try
     // sync between two "devices" on one computer).
@@ -56,6 +60,8 @@ fn main() -> glib::ExitCode {
                 &provider,
                 gtk::STYLE_PROVIDER_PRIORITY_APPLICATION,
             );
+            gtk::IconTheme::for_display(&display)
+                .add_resource_path("/id/digitalku/FocusFlow/icons");
         }
     });
     app.connect_activate(move |app| {

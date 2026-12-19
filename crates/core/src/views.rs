@@ -13,13 +13,14 @@ use chrono::NaiveDate;
 use uuid::Uuid;
 
 use crate::compute::{Computed, Kind, Status, TaskState};
-use crate::model::{FolderStatus, ProjectStatus, Task, TaskStatus};
+use crate::model::{Energy, FolderStatus, ProjectStatus, TagStatus, Task, TaskStatus};
 use crate::snapshot::{Snapshot, TreeIndex};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Perspective {
     Inbox,
     Projects,
+    Tags,
     Forecast,
     Flagged,
     NoDate,
@@ -28,9 +29,10 @@ pub enum Perspective {
 }
 
 impl Perspective {
-    pub const ALL: [Perspective; 7] = [
+    pub const ALL: [Perspective; 8] = [
         Perspective::Inbox,
         Perspective::Projects,
+        Perspective::Tags,
         Perspective::Forecast,
         Perspective::Flagged,
         Perspective::NoDate,
@@ -41,7 +43,10 @@ impl Perspective {
     /// Which view toggles make sense here. The rest are fixed.
     pub fn toggles(self) -> Toggles {
         match self {
-            Perspective::Inbox | Perspective::Projects | Perspective::Flagged => Toggles {
+            Perspective::Inbox
+            | Perspective::Projects
+            | Perspective::Tags
+            | Perspective::Flagged => Toggles {
                 show_deferred: true,
                 show_completed: true,
                 show_waiting: true,
@@ -74,6 +79,7 @@ pub struct Toggles {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Item {
     Folder(Uuid),
+    Tag(Uuid),
     Task(Uuid),
 }
 
@@ -190,15 +196,19 @@ impl<'a> Ctx<'a> {
     /// Rows for matches (already visible and in display order): each with its
     /// subtree, skipping matches already shown under a matching ancestor.
     fn forest(&self, matches: &[Uuid], toggles: Toggles) -> Vec<Row> {
-        let set: HashSet<Uuid> = matches.iter().copied().collect();
         let mut out = Vec::new();
+        self.push_forest(&mut out, matches, 0, toggles);
+        out
+    }
+
+    fn push_forest(&self, out: &mut Vec<Row>, matches: &[Uuid], depth: u32, toggles: Toggles) {
+        let set: HashSet<Uuid> = matches.iter().copied().collect();
         for &m in matches {
             if self.has_ancestor_in(m, &set) {
                 continue;
             }
-            self.push_subtree(&mut out, m, 0, toggles);
+            self.push_subtree(out, m, depth, toggles);
         }
-        out
     }
 
     fn has_ancestor_in(&self, id: Uuid, set: &HashSet<Uuid>) -> bool {
@@ -317,8 +327,39 @@ impl<'a> Ctx<'a> {
                         self.push_subtree(out, p, depth, toggles);
                     }
                 }
+                Item::Tag(_) => {}
             }
         }
+    }
+
+    // -----------------------------------------------------------------------
+    // Tags: the tag tree, each tag followed by its actions, then its child tags
+
+    fn tags_rows(&self, toggles: Toggles) -> Vec<Row> {
+        let outline = self.outline();
+        let mut tagged: HashMap<Uuid, Vec<Uuid>> = HashMap::new();
+        for l in self.snap.task_tags.values().filter(|l| !l.deleted) {
+            if self.visible(l.task_id, toggles) {
+                tagged.entry(l.tag_id).or_default().push(l.task_id);
+            }
+        }
+        for ids in tagged.values_mut() {
+            ids.sort_by_key(|id| (outline.get(id).copied().unwrap_or(usize::MAX), *id));
+            ids.dedup();
+        }
+        let mut out = Vec::new();
+        for (tag, depth) in tag_tree(self.snap, toggles.show_completed) {
+            out.push(Row {
+                item: Item::Tag(tag),
+                depth,
+                has_children: false,
+            });
+            if let Some(ids) = tagged.get(&tag) {
+                self.push_forest(&mut out, ids, depth + 1, toggles);
+            }
+        }
+        set_has_children(&mut out);
+        out
     }
 
     // -----------------------------------------------------------------------
@@ -342,7 +383,71 @@ impl<'a> Ctx<'a> {
 
 fn item_id(item: Item) -> Uuid {
     match item {
-        Item::Folder(id) | Item::Task(id) => id,
+        Item::Folder(id) | Item::Tag(id) | Item::Task(id) => id,
+    }
+}
+
+/// Recompute `has_children` from the depths: a row has children when the next
+/// row is deeper.
+fn set_has_children(rows: &mut [Row]) {
+    for i in 0..rows.len() {
+        rows[i].has_children = rows.get(i + 1).is_some_and(|n| n.depth > rows[i].depth);
+    }
+}
+
+/// Live tags in outline order, each with its depth. Dropped tags, and the tags
+/// under them, are left out unless `include_dropped`.
+pub fn tag_tree(snap: &Snapshot, include_dropped: bool) -> Vec<(Uuid, u32)> {
+    let mut kids: HashMap<Option<Uuid>, Vec<&crate::model::Tag>> = HashMap::new();
+    for t in snap.tags.values().filter(|t| !t.deleted) {
+        let parent = t.parent_id.filter(|p| snap.tag(*p).is_some());
+        kids.entry(parent).or_default().push(t);
+    }
+    for list in kids.values_mut() {
+        list.sort_by(|a, b| (&a.order, a.id).cmp(&(&b.order, b.id)));
+    }
+    fn walk(
+        kids: &HashMap<Option<Uuid>, Vec<&crate::model::Tag>>,
+        parent: Option<Uuid>,
+        depth: u32,
+        include_dropped: bool,
+        seen: &mut HashSet<Uuid>,
+        out: &mut Vec<(Uuid, u32)>,
+    ) {
+        for t in kids.get(&parent).map_or(&[][..], Vec::as_slice) {
+            // A tag cycle is repaired after sync; until then show each tag once.
+            if !seen.insert(t.id) || (t.status == TagStatus::Dropped && !include_dropped) {
+                continue;
+            }
+            out.push((t.id, depth));
+            walk(kids, Some(t.id), depth + 1, include_dropped, seen, out);
+        }
+    }
+    let mut out = Vec::new();
+    walk(
+        &kids,
+        None,
+        0,
+        include_dropped,
+        &mut HashSet::new(),
+        &mut out,
+    );
+    out
+}
+
+/// A tag and every live tag below it.
+pub fn tag_with_descendants(snap: &Snapshot, tag: Uuid) -> HashSet<Uuid> {
+    let mut out = HashSet::from([tag]);
+    loop {
+        let before = out.len();
+        for t in snap.tags.values().filter(|t| !t.deleted) {
+            if t.parent_id.is_some_and(|p| out.contains(&p)) {
+                out.insert(t.id);
+            }
+        }
+        if out.len() == before {
+            return out;
+        }
     }
 }
 
@@ -371,6 +476,7 @@ pub fn build(ctx: &Ctx<'_>, p: Perspective, toggles: Toggles) -> View {
             single(ctx.forest(&matches, toggles))
         }
         Perspective::Projects => single(ctx.projects_rows(toggles)),
+        Perspective::Tags => single(ctx.tags_rows(toggles)),
         Perspective::Flagged => {
             let matches = ctx.sorted_matches(toggles, |t, _| t.flagged && !t.is_project());
             single(ctx.forest(&matches, toggles))
@@ -545,6 +651,102 @@ pub fn search(ctx: &Ctx<'_>, query: &str) -> View {
                 .collect(),
         }],
     }
+}
+
+// ---------------------------------------------------------------------------
+// Quick filter (§3.6)
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EnergyFilter {
+    NotSet,
+    Is(Energy),
+}
+
+/// Narrows any perspective: tags match any (with their child tags), energy is
+/// the effective energy. Device state, never synced.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Filter {
+    pub tags: Vec<Uuid>,
+    pub energy: Option<EnergyFilter>,
+}
+
+impl Filter {
+    pub fn is_empty(&self) -> bool {
+        self.tags.is_empty() && self.energy.is_none()
+    }
+}
+
+/// Keep the tasks that pass `filter`, each with its subtree, and the rows
+/// above them as context (folders, tags, projects, parent actions). Sections
+/// left empty are dropped.
+pub fn narrow(ctx: &Ctx<'_>, view: View, filter: &Filter) -> View {
+    if filter.is_empty() {
+        return view;
+    }
+    let tags: HashSet<Uuid> = filter
+        .tags
+        .iter()
+        .flat_map(|t| tag_with_descendants(ctx.snap, *t))
+        .collect();
+    let passes = |id: Uuid| {
+        let tag_ok = tags.is_empty()
+            || ctx
+                .snap
+                .links_of(id)
+                .iter()
+                .any(|l| tags.contains(&l.tag_id));
+        let energy = ctx.state(id).and_then(|s| s.effective_energy);
+        let energy_ok = match filter.energy {
+            None => true,
+            Some(EnergyFilter::NotSet) => energy.is_none(),
+            Some(EnergyFilter::Is(e)) => energy == Some(e),
+        };
+        tag_ok && energy_ok
+    };
+    let sections = view
+        .sections
+        .into_iter()
+        .filter_map(|s| {
+            let rows = narrow_rows(s.rows, |item| match item {
+                Item::Task(id) => passes(id),
+                Item::Folder(_) | Item::Tag(_) => false,
+            });
+            (!rows.is_empty()).then_some(Section {
+                group: s.group,
+                rows,
+            })
+        })
+        .collect();
+    View { sections }
+}
+
+/// Keep a row when it passes, sits below a row that passes, or has a kept row
+/// below it.
+fn narrow_rows(rows: Vec<Row>, passes: impl Fn(Item) -> bool) -> Vec<Row> {
+    let mut keep = vec![false; rows.len()];
+    // Rows above the current one, by index: (index, whether it passes or sits
+    // under one that does).
+    let mut stack: Vec<(usize, bool)> = Vec::new();
+    for (i, r) in rows.iter().enumerate() {
+        while stack.last().is_some_and(|(j, _)| rows[*j].depth >= r.depth) {
+            stack.pop();
+        }
+        let here = stack.last().is_some_and(|(_, p)| *p) || passes(r.item);
+        if here {
+            keep[i] = true;
+            for (j, _) in &stack {
+                keep[*j] = true;
+            }
+        }
+        stack.push((i, here));
+    }
+    let mut out: Vec<Row> = rows
+        .into_iter()
+        .zip(keep)
+        .filter_map(|(r, k)| k.then_some(r))
+        .collect();
+    set_has_children(&mut out);
+    out
 }
 
 /// Whether a project is on hold by its own status (for a badge).

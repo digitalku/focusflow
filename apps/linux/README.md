@@ -33,7 +33,16 @@ FOCUSFLOW_DATA_DIR=/tmp/ff-a cargo run -p focusflow-gtk
 | `sync.rs` | The sync folder setting and one sync cycle, without GTK (tested). |
 | `rows.rs` | What a list row shows, and the row widget. |
 | `inspector.rs` | The editing pane. Toggles and pickers save at once; text saves 0.5 s after typing stops. |
-| `window.rs` | The window, the keyboard shortcuts and when to sync. |
+| `window.rs` | The window, the quick filter, the keyboard shortcuts and when to sync. |
+| `data/` | Icons the app brings itself (tag, filter), compiled into the binary by `build.rs`. |
+
+## Tags
+
+- **Tags perspective** (Ctrl+3): the tag tree, each tag followed by its actions. Select a tag to rename it, nest it, set it On hold or Dropped, give it a color, or delete it.
+- **On a task**: the Tags group in the inspector. Press `t` to open the picker; Enter takes the first match, or creates the tag when no tag has that name.
+- **Quick entry**: `#name` puts an existing tag on the new task. Case, spaces, `-` and `_` do not matter, so `#deep-work` finds "Deep work". Other `#words` stay in the title. A task added while a tag is selected in Tags gets that tag.
+- **Quick filter** (funnel button): tags (any of, child tags included) and energy. It narrows every perspective and stays set when you switch, until cleared. It lives only while the app runs.
+- **Deleting a tag** asks first. The tag comes off its tasks and the tasks stay. Tags inside it move up one level.
 
 Sync runs in these cases:
 
@@ -47,7 +56,8 @@ It runs on the main thread. That is fine for a local folder.
 
 ## Not done yet
 
-- Tags (the Tags perspective, tags in the inspector and the quick filter).
+- Default tags for a project's new actions (`default_tag_ids`).
+- Keeping the quick filter and the view toggles after a restart.
 - Repeat rules in the inspector.
 - Estimates and attachments.
 - Custom perspectives and Focus.
