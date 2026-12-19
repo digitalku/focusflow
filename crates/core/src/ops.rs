@@ -6,7 +6,7 @@ use chrono::{DateTime, NaiveDate, Utc};
 use uuid::Uuid;
 
 use crate::ids::task_tag_id;
-use crate::model::{TaskStatus, TaskTag};
+use crate::model::{TagStatus, TaskStatus, TaskTag};
 use crate::order::OrderKey;
 use crate::repeat::spawn_next_occurrence;
 use crate::snapshot::Snapshot;
@@ -261,9 +261,53 @@ pub fn remove_tag(snap: &mut Snapshot, task_id: Uuid, tag_id: Uuid) -> Changes {
     changes
 }
 
-/// Remove every link to a tag, for deleting the tag (§9): the tasks stay.
+/// The tags a new action under `parent` starts with: the default tags of
+/// the nearest project above it (domain-model §3.3), in their order. Deleted
+/// and dropped tags are left out.
+pub fn default_tags(snap: &Snapshot, parent: Option<Uuid>) -> Vec<Uuid> {
+    let mut seen = Vec::new();
+    let mut cur = parent.and_then(|p| snap.task(p));
+    while let Some(t) = cur {
+        if seen.contains(&t.id) {
+            break;
+        }
+        seen.push(t.id);
+        if let Some(p) = &t.project {
+            let mut out: Vec<Uuid> = Vec::new();
+            for &id in &p.default_tag_ids {
+                let usable = snap.tag(id).is_some_and(|g| g.status != TagStatus::Dropped);
+                if usable && !out.contains(&id) {
+                    out.push(id);
+                }
+            }
+            return out;
+        }
+        cur = snap.parent_of(t);
+    }
+    Vec::new()
+}
+
+/// Remove every link to a tag, for deleting the tag (§9): the tasks stay,
+/// and projects stop giving it to new actions.
 pub fn unlink_tag(snap: &mut Snapshot, tag_id: Uuid) -> Changes {
     let mut changes = Changes::default();
+    let mut projects: Vec<Uuid> = snap
+        .tasks
+        .values()
+        .filter(|t| {
+            t.project
+                .as_ref()
+                .is_some_and(|p| p.default_tag_ids.contains(&tag_id))
+        })
+        .map(|t| t.id)
+        .collect();
+    projects.sort();
+    for id in projects {
+        if let Some(p) = snap.tasks.get_mut(&id).and_then(|t| t.project.as_mut()) {
+            p.default_tag_ids.retain(|&t| t != tag_id);
+            changes.task(id);
+        }
+    }
     let mut ids: Vec<Uuid> = snap
         .task_tags
         .values()

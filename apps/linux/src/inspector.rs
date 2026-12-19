@@ -13,21 +13,12 @@ use focusflow_core::model::{
 use gtk::{gdk, glib};
 use uuid::Uuid;
 
-use crate::rows::{color_dot, short_date, valid_color};
+use crate::rows::{short_date, valid_color};
+use crate::tagfield::{TagField, Target};
 use crate::window::{App, Selection};
 
 /// What a control does to the selected task (or tag).
 type TaskHandler = Rc<dyn Fn(&Rc<App>, Uuid)>;
-
-/// What a chip's × does with its tag.
-type TagHandler = Rc<dyn Fn(Uuid)>;
-
-/// A line of the tag picker.
-#[derive(Debug, Clone, PartialEq)]
-enum TagChoice {
-    Existing(Uuid),
-    Create(String),
-}
 
 /// The color a tag without one shows in the color button.
 const NO_COLOR: &str = "#9ca3af";
@@ -120,15 +111,8 @@ pub struct Inspector {
     sequential: adw::SwitchRow,
     complete_with_children: adw::SwitchRow,
 
-    tag_chips: gtk::FlowBox,
-    /// What the chips show, to rebuild them only on a change.
-    chip_state: RefCell<Vec<(Uuid, String, Option<String>)>>,
-    /// What a chip's × does: take that tag off the selected task.
-    untag: RefCell<Option<TagHandler>>,
-    pub tag_add: gtk::MenuButton,
-    tag_search: gtk::SearchEntry,
-    tag_list: gtk::ListBox,
-    tag_choices: RefCell<Vec<TagChoice>>,
+    tags: TagField,
+    default_tags: TagField,
 
     project_group: adw::PreferencesGroup,
     ptype: adw::ComboRow,
@@ -224,45 +208,8 @@ impl Inspector {
             details.add(w);
         }
 
-        // Tags: chips, and a picker to add more.
-        let tag_chips = gtk::FlowBox::builder()
-            .selection_mode(gtk::SelectionMode::None)
-            .column_spacing(6)
-            .row_spacing(6)
-            .max_children_per_line(20)
-            .build();
-        tag_chips.add_css_class("ff-chips");
-        let tag_search = gtk::SearchEntry::builder()
-            .placeholder_text("Find or create a tag")
-            .build();
-        let tag_list = gtk::ListBox::builder()
-            .selection_mode(gtk::SelectionMode::None)
-            .activate_on_single_click(true)
-            .build();
-        tag_list.add_css_class("navigation-sidebar");
-        let picker = gtk::Box::new(gtk::Orientation::Vertical, 6);
-        picker.append(&tag_search);
-        picker.append(
-            &gtk::ScrolledWindow::builder()
-                .child(&tag_list)
-                .hscrollbar_policy(gtk::PolicyType::Never)
-                .propagate_natural_height(true)
-                .max_content_height(320)
-                .min_content_width(240)
-                .build(),
-        );
-        let tag_add = gtk::MenuButton::builder()
-            .icon_name("list-add-symbolic")
-            .popover(&gtk::Popover::builder().child(&picker).build())
-            .tooltip_text("Add a tag (t)")
-            .valign(gtk::Align::Center)
-            .build();
-        tag_add.add_css_class("flat");
-        let tags_group = adw::PreferencesGroup::builder().title("Tags").build();
-        tags_group.set_header_suffix(Some(&tag_add));
-        let chips_frame = gtk::Frame::builder().child(&tag_chips).build();
-        chips_frame.add_css_class("view");
-        tags_group.add(&chips_frame);
+        let tags = TagField::new(Target::Task);
+        let default_tags = TagField::new(Target::Defaults);
 
         let ptype = adw::ComboRow::builder()
             .title("Type")
@@ -297,9 +244,10 @@ impl Inspector {
         let task_box = gtk::Box::new(gtk::Orientation::Vertical, 18);
         task_box.append(&main);
         task_box.append(&note_frame);
-        task_box.append(&tags_group);
+        task_box.append(&tags.group);
         task_box.append(&details);
         task_box.append(&project_group);
+        task_box.append(&default_tags.group);
         task_box.append(&buttons);
 
         let folder_name = adw::EntryRow::builder().title("Folder name").build();
@@ -394,13 +342,8 @@ impl Inspector {
             energy,
             sequential,
             complete_with_children,
-            tag_chips,
-            chip_state: RefCell::new(Vec::new()),
-            untag: RefCell::new(None),
-            tag_add,
-            tag_search,
-            tag_list,
-            tag_choices: RefCell::new(Vec::new()),
+            tags,
+            default_tags,
             project_group,
             ptype,
             pstatus,
@@ -444,7 +387,8 @@ impl Inspector {
             || focus == *self.note.upcast_ref::<gtk::Widget>()
             || focus.is_ancestor(&self.folder_name)
             || focus.is_ancestor(&self.tag_name)
-            || focus.is_ancestor(&self.tag_search)
+            || self.tags.holds(&focus)
+            || self.default_tags.holds(&focus)
     }
 
     /// Show `sel`. Text being edited keeps its content when `sel` is already
@@ -478,7 +422,7 @@ impl Inspector {
             return;
         };
         self.show_page(&self.task_box);
-        self.load_chips(&m, id);
+        self.tags.load(&m, id);
         if !keep_text {
             if self.title.text() != t.title {
                 self.title.set_text(&t.title);
@@ -575,6 +519,10 @@ impl Inspector {
             .set_active(t.complete_with_children);
 
         self.project_group.set_visible(t.is_project());
+        self.default_tags.group.set_visible(t.is_project());
+        if t.is_project() {
+            self.default_tags.load(&m, id);
+        }
         if let Some(p) = &t.project {
             self.ptype.set_selected(match p.kind {
                 ProjectType::Parallel => 0,
@@ -672,155 +620,10 @@ impl Inspector {
         self.tag_color_clear.set_sensitive(color.is_some());
     }
 
-    /// The chips of the task's tags, rebuilt only when they changed.
-    fn load_chips(&self, m: &crate::model::Model, id: Uuid) {
-        let state: Vec<(Uuid, String, Option<String>)> = m
-            .tags_of(id)
-            .into_iter()
-            .map(|t| {
-                let name = if t.status == TagStatus::Dropped {
-                    format!("{} (dropped)", m.tag_path(t.id))
-                } else {
-                    m.tag_path(t.id)
-                };
-                (t.id, name, t.color.clone())
-            })
-            .collect();
-        if *self.chip_state.borrow() == state && self.tag_chips.first_child().is_some() {
-            return;
-        }
-        self.tag_chips.remove_all();
-        if state.is_empty() {
-            let l = gtk::Label::new(Some("No tags"));
-            l.add_css_class("dim-label");
-            l.set_xalign(0.0);
-            self.tag_chips.append(&l);
-        }
-        for (tag, name, color) in &state {
-            let chip = gtk::Box::new(gtk::Orientation::Horizontal, 2);
-            chip.add_css_class("ff-pill");
-            chip.add_css_class("ff-tag");
-            let l = gtk::Label::new(None);
-            l.set_markup(&format!(
-                "{}{}",
-                color_dot(color.as_deref()),
-                glib::markup_escape_text(name)
-            ));
-            chip.append(&l);
-            let x = gtk::Button::from_icon_name("window-close-symbolic");
-            x.add_css_class("flat");
-            x.add_css_class("circular");
-            x.add_css_class("ff-expander");
-            x.set_tooltip_text(Some(&format!("Remove {name}")));
-            if let Some(untag) = self.untag.borrow().clone() {
-                let tag = *tag;
-                x.connect_clicked(move |_| untag(tag));
-            }
-            chip.append(&x);
-            self.tag_chips.append(&chip);
-        }
-        self.chip_state.replace(state);
-    }
-
-    /// Fill the tag picker for the selected task and the text typed so far.
-    fn fill_picker(&self, app: &App) {
-        let Some(Selection::Task(task)) = self.current.get() else {
-            return;
-        };
-        let m = app.model.borrow();
-        let query = self.tag_search.text().trim().to_string();
-        let q = query.to_lowercase();
-        let on: Vec<Uuid> = m.tags_of(task).iter().map(|t| t.id).collect();
-        let mut choices = Vec::new();
-        let mut labels = Vec::new();
-        for (id, name, depth) in m.tags() {
-            if on.contains(&id) {
-                continue;
-            }
-            if q.is_empty() {
-                labels.push(format!("{}{}", "    ".repeat(depth as usize), name));
-            } else {
-                let path = m.tag_path(id);
-                if !path.to_lowercase().contains(&q) {
-                    continue;
-                }
-                labels.push(path);
-            }
-            choices.push(TagChoice::Existing(id));
-        }
-        if !query.is_empty() {
-            match m.find_tag(&query) {
-                None => {
-                    choices.push(TagChoice::Create(query.clone()));
-                    labels.push(format!("Create “{query}”"));
-                }
-                // A dropped tag is found by its exact name only.
-                Some(t) if !on.contains(&t) && !choices.contains(&TagChoice::Existing(t)) => {
-                    choices.push(TagChoice::Existing(t));
-                    labels.push(format!("{} (dropped)", m.tag_path(t)));
-                }
-                Some(_) => {}
-            }
-        }
-        self.tag_list.remove_all();
-        for (choice, label) in choices.iter().zip(&labels) {
-            let line = gtk::Box::new(gtk::Orientation::Horizontal, 8);
-            let icon = match choice {
-                TagChoice::Existing(_) => "ff-tag-symbolic",
-                TagChoice::Create(_) => "list-add-symbolic",
-            };
-            line.append(&gtk::Image::from_icon_name(icon));
-            let l = gtk::Label::new(Some(label));
-            l.set_xalign(0.0);
-            l.set_ellipsize(gtk::pango::EllipsizeMode::End);
-            line.append(&l);
-            self.tag_list.append(&line);
-        }
-        if choices.is_empty() {
-            let l = gtk::Label::new(Some(if on.is_empty() {
-                "Type a name to create a tag"
-            } else {
-                "No other tags"
-            }));
-            l.add_css_class("dim-label");
-            l.set_margin_top(6);
-            l.set_margin_bottom(6);
-            self.tag_list.append(&l);
-            if let Some(row) = self.tag_list.row_at_index(0) {
-                row.set_activatable(false);
-            }
-        }
-        self.tag_choices.replace(choices);
-    }
-
-    /// Put the picked tag on the selected task, creating it if asked.
-    fn pick(&self, app: &Rc<App>, index: usize) {
-        let Some(Selection::Task(task)) = self.current.get() else {
-            return;
-        };
-        let Some(choice) = self.tag_choices.borrow().get(index).cloned() else {
-            return;
-        };
-        match choice {
-            TagChoice::Existing(tag) => {
-                app.act(|m| m.tag_task(task, tag));
-            }
-            TagChoice::Create(name) => {
-                app.act(|m| {
-                    let tag = m.add_tag(&name, None)?;
-                    m.tag_task(task, tag)
-                });
-            }
-        }
-        self.tag_search.set_text("");
-        self.fill_picker(app);
-        self.tag_search.grab_focus();
-    }
-
     /// Open the tag picker for the selected task.
     pub fn pick_tag(&self) {
         if matches!(self.current.get(), Some(Selection::Task(_))) {
-            self.tag_add.popup();
+            self.tags.popup();
         }
     }
 
@@ -1104,78 +907,8 @@ impl Inspector {
     fn connect_tags(app: &Rc<App>) {
         let me = &app.inspector;
 
-        // Chips
-        let w = Rc::downgrade(app);
-        me.untag.replace(Some(Rc::new(move |tag| {
-            let Some(app) = w.upgrade() else { return };
-            if let Some(Selection::Task(task)) = app.inspector.current.get() {
-                // After the click returns: the edit rebuilds the chips.
-                glib::idle_add_local_full(glib::Priority::HIGH, move || {
-                    app.act(|m| m.untag_task(task, tag));
-                    glib::ControlFlow::Break
-                });
-            }
-        })));
-
-        // Picker
-        let w = Rc::downgrade(app);
-        if let Some(popover) = me.tag_add.popover() {
-            popover.connect_show(move |_| {
-                if let Some(app) = w.upgrade() {
-                    app.inspector.tag_search.set_text("");
-                    app.inspector.fill_picker(&app);
-                    app.inspector.tag_search.grab_focus();
-                }
-            });
-        }
-        let w = Rc::downgrade(app);
-        me.tag_search.connect_search_changed(move |_| {
-            if let Some(app) = w.upgrade() {
-                app.inspector.fill_picker(&app);
-            }
-        });
-        let w = Rc::downgrade(app);
-        me.tag_search.connect_activate(move |_| {
-            if let Some(app) = w.upgrade() {
-                glib::idle_add_local_full(glib::Priority::HIGH, move || {
-                    // The list follows typing after a short delay: catch up
-                    // first, so Enter picks what the text says now.
-                    app.inspector.fill_picker(&app);
-                    app.inspector.pick(&app, 0);
-                    glib::ControlFlow::Break
-                });
-            }
-        });
-        let w = Rc::downgrade(app);
-        me.tag_list.connect_row_activated(move |_, row| {
-            let Some(app) = w.upgrade() else { return };
-            let i = row.index().max(0) as usize;
-            glib::idle_add_local_full(glib::Priority::HIGH, move || {
-                app.inspector.pick(&app, i);
-                glib::ControlFlow::Break
-            });
-        });
-        // A search field eats Escape ("stop-search"): close the picker then.
-        let w = Rc::downgrade(app);
-        me.tag_search.connect_stop_search(move |_| {
-            if let Some(app) = w.upgrade() {
-                app.inspector.tag_add.popdown();
-            }
-        });
-        // Down from the search field goes to the list.
-        let w = Rc::downgrade(app);
-        let keys = gtk::EventControllerKey::new();
-        keys.connect_key_pressed(move |_, key, _, _| {
-            if key == gdk::Key::Down
-                && let Some(app) = w.upgrade()
-                && let Some(row) = app.inspector.tag_list.row_at_index(0)
-            {
-                row.grab_focus();
-                return glib::Propagation::Stop;
-            }
-            glib::Propagation::Proceed
-        });
-        me.tag_search.add_controller(keys);
+        TagField::connect(app, |app| &app.inspector.tags);
+        TagField::connect(app, |app| &app.inspector.default_tags);
 
         // Tag page
         let with_tag = |f: TaskHandler| {

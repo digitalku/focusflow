@@ -5,6 +5,7 @@ mod model;
 mod paths;
 mod rows;
 mod sync;
+mod tagfield;
 mod window;
 
 use std::cell::RefCell;

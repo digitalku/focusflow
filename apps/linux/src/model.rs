@@ -182,7 +182,9 @@ impl Model {
         let mut changes = Changes::default();
         changes.tasks.push(id);
         let ctx = self.op_ctx();
-        for &tag in tags {
+        // The tags asked for, then the project's default tags (§3.3).
+        let defaults = ops::default_tags(&self.snap, parent);
+        for &tag in tags.iter().chain(&defaults) {
             let c = ops::add_tag(&mut self.snap, id, tag, &ctx)?;
             changes.task_tags.extend(c.task_tags);
         }
@@ -573,6 +575,44 @@ impl Model {
         let c = ops::remove_tag(&mut self.snap, task, tag);
         self.store.apply(&self.snap, &c)?;
         self.reload()
+    }
+
+    /// A project's default tags (dropped ones too, so they can be taken off).
+    pub fn default_tags_of(&self, project: Uuid) -> Vec<&Tag> {
+        let Some(p) = self.snap.task(project).and_then(|t| t.project.as_ref()) else {
+            return Vec::new();
+        };
+        let mut out: Vec<&Tag> = Vec::new();
+        for &id in &p.default_tag_ids {
+            if let Some(t) = self.snap.tag(id)
+                && !out.iter().any(|o| o.id == id)
+            {
+                out.push(t);
+            }
+        }
+        out
+    }
+
+    /// Give new actions in `project` this tag too, after the others.
+    pub fn add_default_tag(&mut self, project: Uuid, tag: Uuid) -> Result<bool> {
+        if self.snap.tag(tag).is_none() {
+            return Err(ops::OpError::NotFound(tag).into());
+        }
+        self.edit_task(project, |t| {
+            if let Some(p) = &mut t.project
+                && !p.default_tag_ids.contains(&tag)
+            {
+                p.default_tag_ids.push(tag);
+            }
+        })
+    }
+
+    pub fn remove_default_tag(&mut self, project: Uuid, tag: Uuid) -> Result<bool> {
+        self.edit_task(project, |t| {
+            if let Some(p) = &mut t.project {
+                p.default_tag_ids.retain(|&x| x != tag);
+            }
+        })
     }
 
     /// Tags for pickers and the quick filter, in outline order with depth.

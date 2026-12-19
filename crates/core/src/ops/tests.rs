@@ -309,3 +309,50 @@ fn unlinking_a_tag_keeps_the_tasks() {
     assert_eq!(k.snap.links_of(b)[0].tag_id, home);
     assert!(k.snap.task(a).is_some());
 }
+
+#[test]
+fn new_actions_take_the_default_tags_of_the_nearest_project() {
+    let mut k = Kit::new();
+    let office = k.tag("Office", None, TagStatus::Active);
+    let phone = k.tag("Phone", None, TagStatus::Active);
+    let old = k.tag("Old", None, TagStatus::Dropped);
+    let gone = k.tag("Gone", None, TagStatus::Active);
+    k.snap.tags.get_mut(&gone).unwrap().deleted = true;
+    let p = k.project("Launch", ProjectType::Parallel);
+    k.t(p).project.as_mut().unwrap().default_tag_ids = vec![phone, old, gone, office, phone];
+    let group = k.action(Some(p), "group");
+    let loose = k.action(None, "loose");
+
+    assert_eq!(default_tags(&k.snap, Some(p)), vec![phone, office]);
+    assert_eq!(default_tags(&k.snap, Some(group)), vec![phone, office]);
+    assert!(default_tags(&k.snap, Some(loose)).is_empty());
+    assert!(default_tags(&k.snap, None).is_empty());
+
+    // A cycle in parents (a bad sync) does not hang.
+    k.t(loose).parent_id = Some(loose);
+    assert!(default_tags(&k.snap, Some(loose)).is_empty());
+}
+
+#[test]
+fn unlinking_a_tag_takes_it_out_of_project_defaults() {
+    let mut k = Kit::new();
+    let office = k.tag("Office", None, TagStatus::Active);
+    let phone = k.tag("Phone", None, TagStatus::Active);
+    let p = k.project("Launch", ProjectType::Parallel);
+    let q = k.project("Other", ProjectType::Parallel);
+    k.t(p).project.as_mut().unwrap().default_tag_ids = vec![office, phone];
+    k.t(q).project.as_mut().unwrap().default_tag_ids = vec![phone];
+
+    let c = unlink_tag(&mut k.snap, office);
+    assert_eq!(c.tasks, vec![p]);
+    assert_eq!(
+        k.snap
+            .task(p)
+            .unwrap()
+            .project
+            .as_ref()
+            .unwrap()
+            .default_tag_ids,
+        vec![phone]
+    );
+}

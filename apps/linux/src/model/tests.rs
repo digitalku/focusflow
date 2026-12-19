@@ -229,3 +229,44 @@ fn deleting_a_tag_keeps_its_tasks_and_child_tags() {
     assert!(m.tags_of(a).is_empty());
     assert!(m.snap.tag(places).is_none());
 }
+
+#[test]
+fn new_actions_in_a_project_start_with_its_default_tags() {
+    let mut m = model();
+    let office = m.add_tag("Office", None).unwrap();
+    let phone = m.add_tag("Phone", None).unwrap();
+    let errands = m.add_tag("Errands", None).unwrap();
+    let p = m.add_project("Launch", None).unwrap();
+    assert!(m.add_default_tag(p, office).unwrap());
+    assert!(m.add_default_tag(p, phone).unwrap());
+    assert!(!m.add_default_tag(p, office).unwrap());
+    let ids = |tags: Vec<&Tag>| -> Vec<Uuid> { tags.iter().map(|t| t.id).collect() };
+    assert_eq!(ids(m.default_tags_of(p)), [office, phone]);
+
+    // Typed tags first, then the defaults, each once.
+    let a = m
+        .add_from_text("Call printer #phone #errands", Place::Under(p), false, &[])
+        .unwrap();
+    assert_eq!(ids(m.tags_of(a)), [phone, errands, office]);
+    // A step inside an action of the project gets them too.
+    let b = m
+        .add_tagged_task("Step", Place::Under(a), false, &[])
+        .unwrap();
+    assert_eq!(ids(m.tags_of(b)), [office, phone]);
+    // Only new actions: one moved in keeps its own tags.
+    let c = m.add_task("Inbox item", Place::Inbox, false).unwrap();
+    assert!(m.tags_of(c).is_empty());
+    m.move_task(c, Some(p)).unwrap();
+    assert!(m.tags_of(c).is_empty());
+
+    // A dropped default is skipped; a deleted one leaves the list.
+    m.edit_tag(phone, |t| t.status = TagStatus::Dropped)
+        .unwrap();
+    let d = m.add_task("d", Place::Under(p), false).unwrap();
+    assert_eq!(ids(m.tags_of(d)), [office]);
+    m.delete_tag(office).unwrap();
+    m.reload().unwrap();
+    assert_eq!(ids(m.default_tags_of(p)), [phone]);
+    assert!(m.remove_default_tag(p, phone).unwrap());
+    assert!(m.default_tags_of(p).is_empty());
+}

@@ -134,7 +134,7 @@ zone. "Today" is the device's local date. A task starts or is due *on a day*.
 | `review_every` | duration \| null | e.g. `7d`, `1m`. null = never reviewed. A new project starts with the synced setting *default review interval* (§3.7). |
 | `last_reviewed_at` | date \| null | |
 | `next_review_at` | date \| null | Set to last review + `review_every` when the user marks it reviewed. |
-| `default_tag_ids` | list of tag ids | Optional: tags new actions in this project start with. |
+| `default_tag_ids` | list of tag ids | Optional: tags new actions in this project start with. They apply when an action is created anywhere under the project (the nearest project above it), after any tags given at creation. Moving an action in does not add them. Dropped and deleted tags are skipped; deleting a tag takes it out of every list. |
 
 A **single-actions** project is a list of unrelated actions (e.g. "Errands",
 "Home maintenance"). It is never complete and never has a next action.
