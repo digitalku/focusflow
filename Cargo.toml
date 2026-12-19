@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/core", "crates/store", "crates/sync"]
+members = ["crates/core", "crates/store", "crates/sync", "apps/linux"]
 
 [workspace.package]
 version = "0.1.0"
@@ -12,6 +12,7 @@ license = "UNLICENSED"
 chrono = { version = "0.4", features = ["serde"] }
 focusflow-core = { path = "crates/core" }
 focusflow-store = { path = "crates/store" }
+focusflow-sync = { path = "crates/sync" }
 rusqlite = { version = "0.44", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

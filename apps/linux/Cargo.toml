@@ -1,0 +1,26 @@
+[package]
+name = "focusflow-gtk"
+description = "FocusFlow for Linux (GTK 4 and libadwaita)"
+version = "0.1.0"
+edition.workspace = true
+rust-version = "1.92" # gtk4-rs 0.11
+license.workspace = true
+publish = false
+
+[[bin]]
+name = "focusflow"
+path = "src/main.rs"
+
+[dependencies]
+adw = { version = "0.9", package = "libadwaita", features = ["v1_8"] }
+chrono.workspace = true
+focusflow-core.workspace = true
+focusflow-store.workspace = true
+focusflow-sync.workspace = true
+gtk = { version = "0.11", package = "gtk4", features = ["v4_20"] }
+serde_json.workspace = true
+thiserror.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

@@ -10,6 +10,7 @@ pub mod ops;
 pub mod order;
 pub mod repeat;
 pub mod snapshot;
+pub mod views;
 
 #[cfg(test)]
 mod testkit;
