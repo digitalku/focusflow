@@ -17,6 +17,52 @@ use crate::rows::{short_date, valid_color};
 use crate::tagfield::{TagField, Target};
 use crate::window::{App, Selection};
 
+mod bulk;
+
+/// A status picked in the inspector's segment.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Want {
+    Active,
+    Waiting,
+    Completed,
+}
+
+/// Bring the task to the status picked, as the web FocusFlow does: a done
+/// or dropped task is reopened first; Waiting is an active task marked as
+/// waiting on someone else. Picking the status it already has does nothing.
+fn set_status(app: &Rc<App>, id: Uuid, want: Want) {
+    let task = app
+        .model
+        .borrow()
+        .snap
+        .task(id)
+        .map(|t| (t.status, t.waiting));
+    let Some((status, waiting)) = task else {
+        return;
+    };
+    let reopened = match status {
+        TaskStatus::Completed if want != Want::Completed => app.act(|m| m.uncomplete(id)),
+        TaskStatus::Dropped => app.act(|m| m.undrop(id)),
+        _ => Some(()),
+    };
+    if reopened.is_none() {
+        return;
+    }
+    match want {
+        Want::Completed => {
+            if status != TaskStatus::Completed {
+                app.toggle_complete(id);
+            }
+        }
+        Want::Active | Want::Waiting => {
+            let on = want == Want::Waiting;
+            if waiting != on {
+                app.act(|m| m.set_waiting(id, on));
+            }
+        }
+    }
+}
+
 /// What a control does to the selected task (or tag).
 type TaskHandler = Rc<dyn Fn(&Rc<App>, Uuid)>;
 
@@ -92,6 +138,72 @@ impl DateRow {
     }
 }
 
+/// The status row as in the web FocusFlow: "Status: Active" over one
+/// segment (Active, Waiting, Completed) with the current one filled, then
+/// Drop and Delete. Icons, so the row is as wide whatever the state.
+struct StatusControls {
+    root: gtk::Box,
+    label: gtk::Label,
+    active: gtk::ToggleButton,
+    waiting: gtk::ToggleButton,
+    complete: gtk::ToggleButton,
+    drop: gtk::ToggleButton,
+    delete: gtk::Button,
+}
+
+impl StatusControls {
+    fn new() -> Self {
+        let label = gtk::Label::new(None);
+        label.set_xalign(0.0);
+        label.add_css_class("caption");
+        label.add_css_class("ff-status-label");
+        let segment_button = |icon: &str, class: &str| {
+            let b = gtk::ToggleButton::builder()
+                .icon_name(icon)
+                .width_request(48)
+                .build();
+            b.add_css_class(class);
+            b
+        };
+        let active = segment_button("media-playback-start-symbolic", "ff-status-active");
+        let waiting = segment_button("ff-waiting-symbolic", "ff-status-waiting");
+        let complete = segment_button("object-select-symbolic", "ff-status-complete");
+        let segment = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+        segment.add_css_class("linked");
+        segment.add_css_class("ff-status-segment");
+        segment.append(&active);
+        segment.append(&waiting);
+        segment.append(&complete);
+        let drop = gtk::ToggleButton::builder()
+            .icon_name("action-unavailable-symbolic")
+            .width_request(40)
+            .build();
+        drop.add_css_class("ff-status-drop");
+        let delete = gtk::Button::builder()
+            .icon_name("user-trash-symbolic")
+            .tooltip_text("Delete (kept 30 days in Recently deleted)")
+            .width_request(40)
+            .build();
+        delete.add_css_class("ff-status-delete");
+        let status_row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+        status_row.append(&segment);
+        status_row.append(&drop);
+        status_row.append(&delete);
+        let root = gtk::Box::new(gtk::Orientation::Vertical, 6);
+        root.append(&label);
+        root.append(&status_row);
+        Self {
+            root,
+            label,
+            active,
+            waiting,
+            complete,
+            drop,
+            delete,
+        }
+    }
+}
+
 pub struct Inspector {
     pub root: gtk::ScrolledWindow,
     task_box: gtk::Box,
@@ -104,7 +216,7 @@ pub struct Inspector {
     place_labels: RefCell<Vec<String>>,
     project_switch: adw::SwitchRow,
     flagged: adw::SwitchRow,
-    waiting: adw::SwitchRow,
+    waiting: gtk::ToggleButton,
     start: DateRow,
     due: DateRow,
     energy: adw::ComboRow,
@@ -119,16 +231,21 @@ pub struct Inspector {
     pstatus: adw::ComboRow,
     review: adw::ActionRow,
     reviewed: gtk::Button,
+    project_focus: gtk::Button,
 
-    complete: gtk::Button,
-    drop: gtk::Button,
+    status_label: gtk::Label,
+    active: gtk::ToggleButton,
+    complete: gtk::ToggleButton,
+    drop: gtk::ToggleButton,
     delete: gtk::Button,
 
     folder_name: adw::EntryRow,
     folder_dropped: adw::SwitchRow,
     folder_delete: gtk::Button,
+    folder_focus: gtk::Button,
 
     tag_box: gtk::Box,
+    empty_box: gtk::Box,
     tag_name: adw::EntryRow,
     tag_parent: adw::ComboRow,
     tag_parent_ids: RefCell<Vec<Option<Uuid>>>,
@@ -138,6 +255,15 @@ pub struct Inspector {
     tag_color: gtk::ColorDialogButton,
     tag_color_clear: gtk::Button,
     tag_delete: gtk::Button,
+
+    /// Several tasks selected: the page that edits them together.
+    bulk: bulk::Bulk,
+    many: RefCell<Vec<Uuid>>,
+    /// Rows picked in Recently deleted: the page that restores them.
+    restore_box: gtk::Box,
+    restore_heading: gtk::Label,
+    restore_button: gtk::Button,
+    deleted: RefCell<Vec<Uuid>>,
 
     current: Cell<Option<Selection>>,
     loading: Cell<bool>,
@@ -149,6 +275,26 @@ pub struct Inspector {
 
 fn strings(items: &[&str]) -> gtk::StringList {
     gtk::StringList::new(items)
+}
+
+/// A row with a button that focuses on the item (or unfocuses).
+fn focus_row(subtitle: &str) -> (adw::ActionRow, gtk::Button) {
+    let row = adw::ActionRow::builder()
+        .title("Focus")
+        .subtitle(subtitle)
+        .build();
+    let button = gtk::Button::builder()
+        .label("Focus")
+        .valign(gtk::Align::Center)
+        .action_name("win.focus")
+        .tooltip_text("Ctrl+Shift+F")
+        .build();
+    row.add_suffix(&button);
+    (row, button)
+}
+
+fn show_focus(button: &gtk::Button, on: bool) {
+    button.set_label(if on { "Unfocus" } else { "Focus" });
 }
 
 impl Inspector {
@@ -170,13 +316,9 @@ impl Inspector {
         let place = adw::ComboRow::builder().title("Project").build();
         let project_switch = adw::SwitchRow::builder()
             .title("Use as project")
-            .subtitle("Its steps become the project's actions")
+            .subtitle("Its subtasks become the project's actions")
             .build();
         let flagged = adw::SwitchRow::builder().title("Flagged").build();
-        let waiting = adw::SwitchRow::builder()
-            .title("Waiting")
-            .subtitle("Waiting for someone else")
-            .build();
         let start = DateRow::new("Start");
         let due = DateRow::new("Due");
         let energy = adw::ComboRow::builder()
@@ -184,11 +326,11 @@ impl Inspector {
             .model(&strings(&["Not set", "Low", "Medium", "High"]))
             .build();
         let sequential = adw::SwitchRow::builder()
-            .title("Steps in order")
-            .subtitle("Only the first remaining step is available")
+            .title("Subtasks in order")
+            .subtitle("Only the first remaining subtask is available")
             .build();
         let complete_with_children = adw::SwitchRow::builder()
-            .title("Complete with last step")
+            .title("Complete with last subtask")
             .build();
 
         let main = adw::PreferencesGroup::new();
@@ -198,7 +340,6 @@ impl Inspector {
             place.upcast_ref::<gtk::Widget>(),
             project_switch.upcast_ref(),
             flagged.upcast_ref(),
-            waiting.upcast_ref(),
             start.row.upcast_ref(),
             due.row.upcast_ref(),
             energy.upcast_ref(),
@@ -229,26 +370,26 @@ impl Inspector {
         project_group.add(&ptype);
         project_group.add(&pstatus);
         project_group.add(&review);
+        let (focus_row_p, project_focus) = focus_row("Show only this project everywhere");
+        project_group.add(&focus_row_p);
 
-        let complete = gtk::Button::with_label("Complete");
-        complete.add_css_class("suggested-action");
-        let drop = gtk::Button::with_label("Drop");
-        let delete = gtk::Button::with_label("Delete");
-        delete.add_css_class("destructive-action");
-        let buttons = gtk::Box::new(gtk::Orientation::Horizontal, 8);
-        buttons.set_homogeneous(true);
-        buttons.append(&complete);
-        buttons.append(&drop);
-        buttons.append(&delete);
-
+        let StatusControls {
+            root: buttons,
+            label: status_label,
+            active,
+            waiting,
+            complete,
+            drop,
+            delete,
+        } = StatusControls::new();
         let task_box = gtk::Box::new(gtk::Orientation::Vertical, 18);
+        task_box.append(&buttons);
         task_box.append(&main);
         task_box.append(&note_frame);
         task_box.append(&tags.group);
         task_box.append(&details);
         task_box.append(&project_group);
         task_box.append(&default_tags.group);
-        task_box.append(&buttons);
 
         let folder_name = adw::EntryRow::builder().title("Folder name").build();
         let folder_dropped = adw::SwitchRow::builder()
@@ -258,6 +399,8 @@ impl Inspector {
         let folder_group = adw::PreferencesGroup::new();
         folder_group.add(&folder_name);
         folder_group.add(&folder_dropped);
+        let (focus_row_f, folder_focus) = focus_row("Show only what is in this folder");
+        folder_group.add(&focus_row_f);
         let folder_delete = gtk::Button::with_label("Delete folder");
         folder_delete.add_css_class("destructive-action");
         folder_delete.set_tooltip_text(Some("Its projects and folders move up one level"));
@@ -315,6 +458,40 @@ impl Inspector {
         content.append(&task_box);
         content.append(&folder_box);
         content.append(&tag_box);
+        let bulk = bulk::Bulk::new();
+        content.append(&bulk.root);
+        let restore_heading = gtk::Label::new(None);
+        restore_heading.set_xalign(0.0);
+        restore_heading.add_css_class("title-3");
+        let restore_hint = gtk::Label::builder()
+            .label("Deleted tasks are kept 30 days, then removed for good. Restoring brings back their subtasks too, where they were.")
+            .wrap(true)
+            .xalign(0.0)
+            .build();
+        restore_hint.add_css_class("dim-label");
+        let restore_button = gtk::Button::builder()
+            .label("Restore")
+            .halign(gtk::Align::Start)
+            .build();
+        restore_button.add_css_class("suggested-action");
+        restore_button.add_css_class("pill");
+        let restore_box = gtk::Box::new(gtk::Orientation::Vertical, 18);
+        restore_box.append(&restore_heading);
+        restore_box.append(&restore_hint);
+        restore_box.append(&restore_button);
+        restore_box.set_visible(false);
+        content.append(&restore_box);
+        // Shown when nothing is selected: the inspector stays open.
+        let empty_box = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        empty_box.append(
+            &adw::StatusPage::builder()
+                .icon_name("sidebar-show-right-symbolic")
+                .title("Nothing selected")
+                .description("Select a task, project, folder or tag to see it here.")
+                .build(),
+        );
+        empty_box.set_visible(false);
+        content.append(&empty_box);
         let clamp = adw::Clamp::builder()
             .child(&content)
             .maximum_size(480)
@@ -349,13 +526,18 @@ impl Inspector {
             pstatus,
             review,
             reviewed,
+            project_focus,
+            status_label,
+            active,
             complete,
             drop,
             delete,
             folder_name,
             folder_dropped,
             folder_delete,
+            folder_focus,
             tag_box,
+            empty_box,
             tag_name,
             tag_parent,
             tag_parent_ids: RefCell::new(Vec::new()),
@@ -365,6 +547,12 @@ impl Inspector {
             tag_color,
             tag_color_clear,
             tag_delete,
+            bulk,
+            many: RefCell::new(Vec::new()),
+            restore_box,
+            restore_heading,
+            restore_button,
+            deleted: RefCell::new(Vec::new()),
             current: Cell::new(None),
             loading: Cell::new(false),
             text_gen: Cell::new(0),
@@ -374,6 +562,49 @@ impl Inspector {
 
     pub fn current(&self) -> Option<Selection> {
         self.current.get()
+    }
+
+    /// The tasks shown together, when several are selected.
+    pub fn many(&self) -> Vec<Uuid> {
+        self.many.borrow().clone()
+    }
+
+    /// The deleted tasks picked in Recently deleted.
+    pub fn deleted(&self) -> Vec<Uuid> {
+        self.deleted.borrow().clone()
+    }
+
+    /// Show deleted tasks picked in Recently deleted, to restore.
+    pub fn load_deleted(&self, app: &Rc<App>, ids: Vec<Uuid>) {
+        if ids.is_empty() {
+            return self.load(app, None);
+        }
+        self.many.borrow_mut().clear();
+        self.current.set(None);
+        self.restore_heading.set_label(&match ids.len() {
+            1 => "1 deleted task".to_string(),
+            n => format!("{n} deleted tasks"),
+        });
+        self.restore_button.set_label(&match ids.len() {
+            1 => "Restore".to_string(),
+            n => format!("Restore {n} tasks"),
+        });
+        *self.deleted.borrow_mut() = ids;
+        self.show_page(&self.restore_box);
+    }
+
+    /// Show several tasks, to edit together.
+    pub fn load_many(&self, app: &Rc<App>, ids: Vec<Uuid>) {
+        if self.current.get().is_some() {
+            self.flush(app);
+        }
+        self.deleted.borrow_mut().clear();
+        self.current.set(None);
+        self.loading.set(true);
+        self.bulk.load(app, &ids);
+        *self.many.borrow_mut() = ids;
+        self.show_page(&self.bulk.root);
+        self.loading.set(false);
     }
 
     fn text_has_focus(&self) -> bool {
@@ -398,6 +629,8 @@ impl Inspector {
         if !same {
             self.flush(app);
         }
+        self.many.borrow_mut().clear();
+        self.deleted.borrow_mut().clear();
         self.current.set(sel);
         self.loading.set(true);
         let keep_text = same && self.text_has_focus();
@@ -405,13 +638,20 @@ impl Inspector {
             Some(Selection::Task(id)) => self.load_task(app, id, keep_text),
             Some(Selection::Folder(id)) => self.load_folder(app, id, keep_text),
             Some(Selection::Tag(id)) => self.load_tag(app, id, keep_text),
-            None => {}
+            None => self.show_page(&self.empty_box),
         }
         self.loading.set(false);
     }
 
     fn show_page(&self, page: &gtk::Box) {
-        for b in [&self.task_box, &self.folder_box, &self.tag_box] {
+        for b in [
+            &self.task_box,
+            &self.folder_box,
+            &self.tag_box,
+            &self.empty_box,
+            &self.bulk.root,
+            &self.restore_box,
+        ] {
             b.set_visible(b == page);
         }
     }
@@ -481,7 +721,6 @@ impl Inspector {
         self.project_switch.set_visible(at_root);
         self.project_switch.set_active(t.is_project());
         self.flagged.set_active(t.flagged);
-        self.waiting.set_active(t.waiting);
         self.waiting.set_visible(!t.is_project());
 
         let follows = (!m.owns_dates(id))
@@ -541,21 +780,60 @@ impl Inspector {
                 .map_or_else(|| "never".to_string(), |r| format!("every {r}"));
             self.review
                 .set_subtitle(&glib::markup_escape_text(&format!("{next} ({every})")));
+            show_focus(&self.project_focus, app.focus_id() == Some(id));
         }
 
-        self.complete
-            .set_label(if t.status == TaskStatus::Completed {
-                "Mark incomplete"
-            } else {
-                "Complete"
-            });
-        self.complete.set_sensitive(t.status != TaskStatus::Dropped);
-        self.drop.set_label(if t.status == TaskStatus::Dropped {
-            "Undrop"
+        self.show_status(t.status, t.waiting);
+    }
+
+    /// The status row: the segment shows Active, Waiting or Completed (none
+    /// when dropped), Drop is pressed while dropped. Waiting counts only
+    /// while the task is still to be done, as in the list.
+    fn show_status(&self, status: TaskStatus, waiting: bool) {
+        let loading = self.loading.replace(true);
+        let done = status == TaskStatus::Completed;
+        let dropped = status == TaskStatus::Dropped;
+        let waiting = waiting && status == TaskStatus::Active;
+        self.active
+            .set_active(status == TaskStatus::Active && !waiting);
+        self.waiting.set_active(waiting);
+        self.complete.set_active(done);
+        self.drop.set_active(dropped);
+        let word = if dropped {
+            "Dropped"
+        } else if done {
+            "Completed"
+        } else if waiting {
+            "Waiting"
         } else {
-            "Drop"
-        });
-        self.drop.set_sensitive(t.status != TaskStatus::Completed);
+            "Active"
+        };
+        self.status_label
+            .set_markup(&format!("Status: <b>{word}</b>"));
+        self.active.set_tooltip_text(Some("Active"));
+        self.waiting
+            .set_tooltip_text(Some("Waiting: still to do, waiting on someone else (w)"));
+        self.complete.set_tooltip_text(Some("Completed (x)"));
+        self.drop.set_tooltip_text(Some(if dropped {
+            "Dropped. Click to undrop"
+        } else {
+            "Drop: no longer to be done"
+        }));
+        self.loading.set(loading);
+    }
+
+    /// Put the buttons back as the task is: a click toggles them before the
+    /// change is made, and a change can be cancelled.
+    fn reset_status(&self, app: &App, id: Uuid) {
+        let task = app
+            .model
+            .borrow()
+            .snap
+            .task(id)
+            .map(|t| (t.status, t.waiting));
+        if let Some((status, waiting)) = task {
+            self.show_status(status, waiting);
+        }
     }
 
     fn load_folder(&self, app: &App, id: Uuid, keep_text: bool) {
@@ -567,6 +845,7 @@ impl Inspector {
         }
         self.folder_dropped
             .set_active(f.status == FolderStatus::Dropped);
+        show_focus(&self.folder_focus, app.focus_id() == Some(id));
     }
 
     fn load_tag(&self, app: &App, id: Uuid, keep_text: bool) {
@@ -765,11 +1044,17 @@ impl Inspector {
         }));
         me.flagged.connect_active_notify(move |_| f());
 
-        let f = with_task(Rc::new(|app, id| {
-            let on = app.inspector.waiting.is_active();
-            app.act(|m| m.set_waiting(id, on));
-        }));
-        me.waiting.connect_active_notify(move |_| f());
+        for (button, want) in [
+            (&me.active, Want::Active),
+            (&me.waiting, Want::Waiting),
+            (&me.complete, Want::Completed),
+        ] {
+            let f = with_task(Rc::new(move |app, id| {
+                app.inspector.reset_status(app, id);
+                set_status(app, id, want);
+            }));
+            button.connect_clicked(move |_| f());
+        }
 
         for (which, row) in [(0, &me.start), (1, &me.due)] {
             let f = with_task(Rc::new(move |app, id| {
@@ -788,7 +1073,7 @@ impl Inspector {
                     }
                 });
             }));
-            row.calendar.connect_day_selected(move |_| f());
+            crate::openrow::on_day_picked(&row.calendar, move |_| f());
             let f = with_task(Rc::new(move |app, id| {
                 app.edit_task(id, move |t| {
                     if which == 0 {
@@ -857,19 +1142,21 @@ impl Inspector {
         }));
         me.reviewed.connect_clicked(move |_| f());
 
-        let f = with_task(Rc::new(|app, id| app.toggle_complete(id)));
-        me.complete.connect_clicked(move |_| f());
         let f = with_task(Rc::new(|app, id| {
-            let dropped = app
-                .model
-                .borrow()
-                .snap
-                .task(id)
-                .is_some_and(|t| t.status == TaskStatus::Dropped);
-            if dropped {
-                app.act(|m| m.undrop(id));
-            } else {
-                app.act(|m| m.drop_task(id));
+            app.inspector.reset_status(app, id);
+            let status = app.model.borrow().snap.task(id).map(|t| t.status);
+            match status {
+                Some(TaskStatus::Dropped) => {
+                    app.act(|m| m.undrop(id));
+                }
+                Some(TaskStatus::Completed) => {
+                    if app.act(|m| m.uncomplete(id)).is_some() {
+                        app.act(|m| m.drop_task(id));
+                    }
+                }
+                _ => {
+                    app.act(|m| m.drop_task(id));
+                }
             }
         }));
         me.drop.connect_clicked(move |_| f());
@@ -902,6 +1189,14 @@ impl Inspector {
         });
 
         Self::connect_tags(app);
+        bulk::Bulk::connect(app);
+        let w = Rc::downgrade(app);
+        me.restore_button.connect_clicked(move |_| {
+            if let Some(app) = w.upgrade() {
+                let ids = app.inspector.deleted();
+                app.restore_deleted(ids);
+            }
+        });
     }
 
     fn connect_tags(app: &Rc<App>) {

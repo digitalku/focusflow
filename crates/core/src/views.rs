@@ -40,40 +40,121 @@ impl Perspective {
         Perspective::Completed,
     ];
 
-    /// Which view toggles make sense here. The rest are fixed.
-    pub fn toggles(self) -> Toggles {
+    /// Which view options make sense here. The rest stay at Hide.
+    pub fn offers(self) -> Offered {
         match self {
             Perspective::Inbox
             | Perspective::Projects
             | Perspective::Tags
-            | Perspective::Flagged => Toggles {
-                show_deferred: true,
-                show_completed: true,
-                show_waiting: true,
+            | Perspective::Flagged => Offered {
+                deferred: true,
+                completed: true,
+                waiting: true,
             },
-            Perspective::Forecast => Toggles {
-                show_deferred: true,
-                show_completed: false,
-                show_waiting: true,
+            Perspective::Forecast => Offered {
+                deferred: true,
+                completed: false,
+                waiting: true,
             },
             // Nothing in No Date can be deferred (§8).
-            Perspective::NoDate => Toggles {
-                show_deferred: false,
-                show_completed: false,
-                show_waiting: true,
+            Perspective::NoDate => Offered {
+                deferred: false,
+                completed: false,
+                waiting: true,
             },
-            Perspective::Review | Perspective::Completed => Toggles::default(),
+            Perspective::Review | Perspective::Completed => Offered::default(),
         }
     }
 }
 
-/// The view toggles (domain-model §3.6). All off by default. As a return value
-/// of [`Perspective::toggles`], `true` means the toggle is offered.
+/// Completed and dropped tasks to show: none, those done in the last
+/// [`RECENT_DAYS`] days, or all.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub enum DoneShow {
+    #[default]
+    Hide,
+    Recent,
+    All,
+}
+
+/// Deferred tasks to show: none, those starting within [`SOON_DAYS`] days,
+/// or all.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub enum DeferredShow {
+    #[default]
+    Hide,
+    Soon,
+    All,
+}
+
+/// Waiting tasks: hidden, shown with the rest, or only them (with the rows
+/// above them as context).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub enum WaitingShow {
+    #[default]
+    Hide,
+    Show,
+    Only,
+}
+
+/// "Recent" for completed and dropped tasks: done today or in the days
+/// before, this many days in all.
+pub const RECENT_DAYS: u64 = 7;
+/// "Soon" for deferred tasks: starting within this many days.
+pub const SOON_DAYS: u64 = 7;
+
+/// The view options (domain-model §3.6). Everything hidden by default.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Toggles {
-    pub show_deferred: bool,
-    pub show_completed: bool,
-    pub show_waiting: bool,
+    pub deferred: DeferredShow,
+    pub completed: DoneShow,
+    pub waiting: WaitingShow,
+}
+
+impl Toggles {
+    /// Everything shown.
+    pub const ALL: Toggles = Toggles {
+        deferred: DeferredShow::All,
+        completed: DoneShow::All,
+        waiting: WaitingShow::Show,
+    };
+
+    /// Where a perspective starts until the user changes its options:
+    /// recently done, starting soon and waiting tasks are shown.
+    pub const STARTING: Toggles = Toggles {
+        deferred: DeferredShow::Soon,
+        completed: DoneShow::Recent,
+        waiting: WaitingShow::Show,
+    };
+
+    /// Options the perspective does not offer go back to Hide.
+    pub fn within(self, offered: Offered) -> Toggles {
+        Toggles {
+            deferred: if offered.deferred {
+                self.deferred
+            } else {
+                DeferredShow::Hide
+            },
+            completed: if offered.completed {
+                self.completed
+            } else {
+                DoneShow::Hide
+            },
+            waiting: if offered.waiting {
+                self.waiting
+            } else {
+                WaitingShow::Hide
+            },
+        }
+    }
+}
+
+/// Which view options a perspective offers.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Offered {
+    pub deferred: bool,
+    pub completed: bool,
+    pub waiting: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -164,10 +245,55 @@ impl<'a> Ctx<'a> {
             return false;
         };
         match s.status {
-            Status::Completed | Status::Dropped => toggles.show_completed,
-            Status::Deferred => toggles.show_deferred,
-            Status::Waiting => toggles.show_waiting,
+            Status::Completed | Status::Dropped => match toggles.completed {
+                DoneShow::Hide => false,
+                DoneShow::Recent => self.done_recently(id),
+                DoneShow::All => true,
+            },
+            Status::Deferred => match toggles.deferred {
+                DeferredShow::Hide => false,
+                DeferredShow::Soon => self.starts_soon(s),
+                DeferredShow::All => true,
+            },
+            Status::Waiting => toggles.waiting != WaitingShow::Hide,
             _ => true,
+        }
+    }
+
+    /// Whether the task, or the ancestor whose status it follows, was
+    /// completed or dropped in the last [`RECENT_DAYS`] days.
+    fn done_recently(&self, id: Uuid) -> bool {
+        let Some(since) = self
+            .today
+            .checked_sub_days(chrono::Days::new(RECENT_DAYS - 1))
+        else {
+            return true;
+        };
+        let mut seen = HashSet::new();
+        let mut cur = self.snap.task(id);
+        while let Some(t) = cur {
+            let when = match t.status {
+                TaskStatus::Completed => t.completed_at,
+                TaskStatus::Dropped => t.dropped_at,
+                _ => None,
+            };
+            if let Some(when) = when {
+                return when.date_naive() >= since;
+            }
+            if !seen.insert(t.id) {
+                break;
+            }
+            cur = self.snap.parent_of(t);
+        }
+        false
+    }
+
+    /// Whether a deferred task starts within [`SOON_DAYS`] days.
+    fn starts_soon(&self, s: &TaskState) -> bool {
+        let limit = self.today.checked_add_days(chrono::Days::new(SOON_DAYS));
+        match (s.effective_start, limit) {
+            (Some(start), Some(limit)) => start <= limit,
+            _ => false,
         }
     }
 
@@ -230,11 +356,7 @@ impl<'a> Ctx<'a> {
     /// flat lists follow the order the user arranged.
     fn outline(&self) -> HashMap<Uuid, usize> {
         let mut order = Vec::new();
-        for row in self.projects_rows(Toggles {
-            show_deferred: true,
-            show_completed: true,
-            show_waiting: true,
-        }) {
+        for row in self.projects_rows(Toggles::ALL) {
             if let Item::Task(id) = row.item {
                 order.push(id);
             }
@@ -310,7 +432,7 @@ impl<'a> Ctx<'a> {
                         .snap
                         .folder(f)
                         .is_some_and(|f| f.status == FolderStatus::Dropped);
-                    if dropped && !toggles.show_completed {
+                    if dropped && toggles.completed == DoneShow::Hide {
                         continue;
                     }
                     let at = out.len();
@@ -348,7 +470,7 @@ impl<'a> Ctx<'a> {
             ids.dedup();
         }
         let mut out = Vec::new();
-        for (tag, depth) in tag_tree(self.snap, toggles.show_completed) {
+        for (tag, depth) in tag_tree(self.snap, toggles.completed != DoneShow::Hide) {
             out.push(Row {
                 item: Item::Tag(tag),
                 depth,
@@ -453,13 +575,20 @@ pub fn tag_with_descendants(snap: &Snapshot, tag: Uuid) -> HashSet<Uuid> {
 
 /// Rows of a built-in perspective.
 pub fn build(ctx: &Ctx<'_>, p: Perspective, toggles: Toggles) -> View {
-    // A toggle the perspective does not offer stays off.
-    let offered = p.toggles();
-    let toggles = Toggles {
-        show_deferred: toggles.show_deferred && offered.show_deferred,
-        show_completed: toggles.show_completed && offered.show_completed,
-        show_waiting: toggles.show_waiting && offered.show_waiting,
-    };
+    let toggles = toggles.within(p.offers());
+    let view = build_all(ctx, p, toggles);
+    if toggles.waiting == WaitingShow::Only {
+        // Only waiting tasks, each with its subtree, and the rows above.
+        narrow_view(view, |item| match item {
+            Item::Task(id) => ctx.state(id).is_some_and(|s| s.status == Status::Waiting),
+            Item::Folder(_) | Item::Tag(_) => false,
+        })
+    } else {
+        view
+    }
+}
+
+fn build_all(ctx: &Ctx<'_>, p: Perspective, toggles: Toggles) -> View {
     let single = |rows| View {
         sections: vec![Section { group: None, rows }],
     };
@@ -543,15 +672,22 @@ pub fn build(ctx: &Ctx<'_>, p: Perspective, toggles: Toggles) -> View {
                 let Some(g) = ctx.forecast_group(t.id) else {
                     continue;
                 };
-                if g == Group::Upcoming && !toggles.show_deferred {
-                    continue;
+                if g == Group::Upcoming {
+                    let shown = match toggles.deferred {
+                        DeferredShow::Hide => false,
+                        DeferredShow::Soon => ctx.starts_soon(s),
+                        DeferredShow::All => true,
+                    };
+                    if !shown {
+                        continue;
+                    }
                 }
                 // Upcoming tasks are deferred by definition; the group is the
                 // toggle.
                 if g != Group::Upcoming && !ctx.visible(t.id, toggles) {
                     continue;
                 }
-                if s.status == Status::Waiting && !toggles.show_waiting {
+                if s.status == Status::Waiting && toggles.waiting == WaitingShow::Hide {
                     continue;
                 }
                 groups.entry(g).or_default().push(t.id);
@@ -577,7 +713,9 @@ pub fn build(ctx: &Ctx<'_>, p: Perspective, toggles: Toggles) -> View {
                         .then(a.cmp(b))
                 });
                 let mut t = toggles;
-                t.show_deferred |= g == Group::Upcoming;
+                if g == Group::Upcoming {
+                    t.deferred = DeferredShow::All;
+                }
                 let rows = ctx.forest(&ids, t);
                 sections.push(Section {
                     group: Some(g),
@@ -703,14 +841,98 @@ pub fn narrow(ctx: &Ctx<'_>, view: View, filter: &Filter) -> View {
         };
         tag_ok && energy_ok
     };
+    narrow_view(view, |item| match item {
+        Item::Task(id) => passes(id),
+        Item::Folder(_) | Item::Tag(_) => false,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Focus (§3.6)
+
+/// What Focus narrows everything to: one project, or one folder with the
+/// folders and projects inside it. Device state, never synced.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Focus {
+    Folder(Uuid),
+    Project(Uuid),
+}
+
+impl Focus {
+    /// The focus for a folder or a project; `None` for anything else.
+    pub fn of(snap: &Snapshot, id: Uuid) -> Option<Focus> {
+        if snap.folder(id).is_some() {
+            return Some(Focus::Folder(id));
+        }
+        snap.task(id)
+            .filter(|t| t.is_project())
+            .map(|_| Focus::Project(id))
+    }
+
+    pub fn id(self) -> Uuid {
+        match self {
+            Focus::Folder(id) | Focus::Project(id) => id,
+        }
+    }
+
+    /// Whether the folder or project is still there.
+    pub fn exists(self, snap: &Snapshot) -> bool {
+        Focus::of(snap, self.id()) == Some(self)
+    }
+}
+
+/// Whether `folder` is `top` or inside it.
+fn folder_within(snap: &Snapshot, folder: Uuid, top: Uuid) -> bool {
+    let mut seen = Vec::new();
+    let mut cur = snap.folder(folder);
+    while let Some(f) = cur {
+        if f.id == top {
+            return true;
+        }
+        if seen.contains(&f.id) {
+            return false;
+        }
+        seen.push(f.id);
+        cur = f.parent_id.and_then(|p| snap.folder(p));
+    }
+    false
+}
+
+/// Whether a task is in the focus: it is the focused project or inside it,
+/// or its project sits in the focused folder. Inbox items never are.
+pub fn in_focus(ctx: &Ctx<'_>, focus: Focus, task: Uuid) -> bool {
+    let Some(project) = ctx.state(task).and_then(|s| s.project_id) else {
+        return false;
+    };
+    match focus {
+        Focus::Project(p) => project == p,
+        Focus::Folder(f) => ctx
+            .snap
+            .task(project)
+            .and_then(|p| p.folder_id)
+            .is_some_and(|folder| folder_within(ctx.snap, folder, f)),
+    }
+}
+
+/// Keep what is in the focus, each with its subtree, and the rows above as
+/// context. Sections left empty are dropped.
+pub fn focus(ctx: &Ctx<'_>, view: View, focus: Focus) -> View {
+    narrow_view(view, |item| match item {
+        Item::Task(id) => in_focus(ctx, focus, id),
+        Item::Folder(id) => match focus {
+            Focus::Folder(f) => folder_within(ctx.snap, id, f),
+            Focus::Project(_) => false,
+        },
+        Item::Tag(_) => false,
+    })
+}
+
+fn narrow_view(view: View, passes: impl Fn(Item) -> bool) -> View {
     let sections = view
         .sections
         .into_iter()
         .filter_map(|s| {
-            let rows = narrow_rows(s.rows, |item| match item {
-                Item::Task(id) => passes(id),
-                Item::Folder(_) | Item::Tag(_) => false,
-            });
+            let rows = narrow_rows(s.rows, &passes);
             (!rows.is_empty()).then_some(Section {
                 group: s.group,
                 rows,

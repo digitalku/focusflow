@@ -3,8 +3,10 @@
 //! field by field.
 
 pub mod backend;
+pub mod dropbox;
 pub mod engine;
 pub mod format;
+pub mod mirror;
 pub mod repair;
 
 pub use backend::{LocalFolder, SyncBackend};

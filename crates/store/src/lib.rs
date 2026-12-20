@@ -7,10 +7,12 @@
 //! back with [`Store::apply`], which stamps every changed field with one new
 //! clock per transaction.
 
+pub mod backup;
+pub mod laravel;
 mod record;
 mod schema;
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
 
 use focusflow_core::hlc::{ClockAhead, Hlc, HlcClock, wall_clock_ms};
@@ -52,6 +54,8 @@ pub type Result<T> = std::result::Result<T, StoreError>;
 pub trait Entity: Serialize + DeserializeOwned {
     const KIND: Kind;
     fn id(&self) -> Uuid;
+    fn is_deleted(&self) -> bool;
+    fn set_deleted(&mut self);
 }
 
 macro_rules! entity {
@@ -60,6 +64,12 @@ macro_rules! entity {
             const KIND: Kind = $k;
             fn id(&self) -> Uuid {
                 self.id
+            }
+            fn is_deleted(&self) -> bool {
+                self.deleted
+            }
+            fn set_deleted(&mut self) {
+                self.deleted = true;
             }
         }
     };
@@ -85,6 +95,15 @@ pub struct MergeReport {
     /// Remote clocks too far in the future (sync-design §7): merged, not followed.
     pub clock_warnings: Vec<ClockAhead>,
     pub purged: usize,
+}
+
+/// The result of [`Store::replace_all`].
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct Replaced {
+    /// Items written from the new data (new or changed).
+    pub written: usize,
+    /// Live items that were not in the new data and are now deleted.
+    pub removed: usize,
 }
 
 /// A row of the Recently deleted perspective.
@@ -236,6 +255,42 @@ impl Store {
                 .into_iter()
                 .map(|id| (Kind::TaskTag, id)),
         );
+        meta_set(&tx, "last_hlc", &clock.to_string())?;
+        tx.commit()?;
+        Ok(out)
+    }
+
+    /// Make the stored items those of `with` (a restored backup), as one
+    /// local change with one clock, so it syncs out like any edit and wins
+    /// over older edits on other devices.
+    ///
+    /// Live items missing from `with` are deleted, not erased: removed tasks
+    /// show in Recently deleted as one delete. Tag links of those tasks stay
+    /// as they are, as with any delete, so Restore brings the tags back too.
+    pub fn replace_all(&mut self, with: &Snapshot) -> Result<Replaced> {
+        let current = self.load()?.snapshot;
+        let clock = self.clock.tick((self.wall)());
+        let tx = self.conn.transaction()?;
+        let mut out = Replaced::default();
+        replace_kind(
+            &tx,
+            clock,
+            &with.folders,
+            &current.folders,
+            |_| true,
+            &mut out,
+        )?;
+        replace_kind(&tx, clock, &with.tags, &current.tags, |_| true, &mut out)?;
+        replace_kind(&tx, clock, &with.tasks, &current.tasks, |_| true, &mut out)?;
+        let kept = |l: &TaskTag| with.tasks.contains_key(&l.task_id);
+        replace_kind(
+            &tx,
+            clock,
+            &with.task_tags,
+            &current.task_tags,
+            kept,
+            &mut out,
+        )?;
         meta_set(&tx, "last_hlc", &clock.to_string())?;
         tx.commit()?;
         Ok(out)
@@ -459,6 +514,33 @@ fn write_items<E: Entity>(tx: &Transaction<'_>, clock: Hlc, items: &[&E]) -> Res
         changed.push(id);
     }
     Ok(changed)
+}
+
+/// Write `new` and delete the live items of `old` that `new` lacks and
+/// `remove` agrees to.
+fn replace_kind<E: Entity + Clone>(
+    tx: &Transaction<'_>,
+    clock: Hlc,
+    new: &HashMap<Uuid, E>,
+    old: &HashMap<Uuid, E>,
+    remove: impl Fn(&E) -> bool,
+    out: &mut Replaced,
+) -> Result<()> {
+    let mut items: Vec<&E> = new.values().filter(|e| !e.is_deleted()).collect();
+    items.sort_by_key(|e| e.id());
+    out.written += write_items(tx, clock, &items)?.len();
+    let mut gone: Vec<E> = old
+        .values()
+        .filter(|e| !e.is_deleted() && !new.contains_key(&e.id()) && remove(e))
+        .cloned()
+        .collect();
+    gone.sort_by_key(|e| e.id());
+    for e in &mut gone {
+        e.set_deleted();
+    }
+    let gone: Vec<&E> = gone.iter().collect();
+    out.removed += write_items(tx, clock, &gone)?.len();
+    Ok(())
 }
 
 fn get_record(conn: &Connection, kind: Kind, id: Uuid) -> Result<Option<Record>> {

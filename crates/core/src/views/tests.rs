@@ -16,6 +16,20 @@ fn show(k: &Kit, p: Perspective, toggles: Toggles) -> Vec<String> {
 }
 
 fn show_filtered(k: &Kit, p: Perspective, toggles: Toggles, filter: &Filter) -> Vec<String> {
+    show_with(k, p, toggles, filter, None)
+}
+
+fn show_focused(k: &Kit, p: Perspective, f: Focus) -> Vec<String> {
+    show_with(k, p, NONE, &Filter::default(), Some(f))
+}
+
+fn show_with(
+    k: &Kit,
+    p: Perspective,
+    toggles: Toggles,
+    filter: &Filter,
+    f: Option<Focus>,
+) -> Vec<String> {
     let computed = compute(
         &k.snap,
         &Context {
@@ -25,7 +39,11 @@ fn show_filtered(k: &Kit, p: Perspective, toggles: Toggles, filter: &Filter) -> 
     );
     let index = TreeIndex::build(&k.snap);
     let ctx = Ctx::new(&k.snap, &computed, &index, today());
-    render(&k.snap, &narrow(&ctx, build(&ctx, p, toggles), filter))
+    let mut view = narrow(&ctx, build(&ctx, p, toggles), filter);
+    if let Some(f) = f {
+        view = focus(&ctx, view, f);
+    }
+    render(&k.snap, &view)
 }
 
 fn render(snap: &Snapshot, view: &View) -> Vec<String> {
@@ -47,16 +65,12 @@ fn render(snap: &Snapshot, view: &View) -> Vec<String> {
 }
 
 const NONE: Toggles = Toggles {
-    show_deferred: false,
-    show_completed: false,
-    show_waiting: false,
+    deferred: DeferredShow::Hide,
+    completed: DoneShow::Hide,
+    waiting: WaitingShow::Hide,
 };
 
-const ALL: Toggles = Toggles {
-    show_deferred: true,
-    show_completed: true,
-    show_waiting: true,
-};
+const ALL: Toggles = Toggles::ALL;
 
 #[test]
 fn inbox_shows_items_with_their_steps_and_hides_deferred_and_done() {
@@ -92,7 +106,7 @@ fn hiding_a_task_hides_its_subtree() {
             &k,
             Perspective::Inbox,
             Toggles {
-                show_waiting: true,
+                waiting: WaitingShow::Show,
                 ..NONE
             }
         ),
@@ -195,7 +209,7 @@ fn forecast_groups() {
         &k,
         Perspective::Forecast,
         Toggles {
-            show_deferred: true,
+            deferred: DeferredShow::All,
             ..NONE
         },
     );
@@ -437,5 +451,150 @@ fn the_quick_filter_keeps_matches_with_their_context_and_steps() {
     assert_eq!(
         show_filtered(&k, Perspective::Inbox, NONE, &unset),
         ["inbox"]
+    );
+}
+
+#[test]
+fn focus_narrows_to_a_project_or_a_folder_with_what_is_inside() {
+    let mut k = Kit::new();
+    let work = k.folder("Work", None, FolderStatus::Active);
+    let clients = k.folder("Clients", Some(work), FolderStatus::Active);
+    let home = k.folder("Home", None, FolderStatus::Active);
+    let acme = k.project("Acme", ProjectType::Parallel);
+    k.t(acme).folder_id = Some(clients);
+    let paint = k.project("Paint", ProjectType::Parallel);
+    k.t(paint).folder_id = Some(home);
+    let loose = k.project("Loose", ProjectType::Parallel);
+    let a = k.action(Some(acme), "Call Acme");
+    k.action(Some(a), "Find number");
+    let b = k.action(Some(paint), "Buy paint");
+    let c = k.action(Some(loose), "Loose end");
+    let i = k.action(None, "Inbox item");
+    let phone = k.tag("Phone", None, TagStatus::Active);
+    for t in [a, b, c, i] {
+        k.t(t).flagged = true;
+        k.link(t, phone);
+    }
+
+    let snap = &k.snap;
+    assert_eq!(Focus::of(snap, work), Some(Focus::Folder(work)));
+    assert_eq!(Focus::of(snap, acme), Some(Focus::Project(acme)));
+    assert_eq!(Focus::of(snap, a), None, "an action is not a focus");
+    assert_eq!(Focus::of(snap, phone), None);
+
+    // A folder: its subfolders and their projects, with the folders above.
+    let on_work = Focus::Folder(work);
+    assert_eq!(
+        show_focused(&k, Perspective::Projects, on_work),
+        [
+            "[Work]",
+            "  [Clients]",
+            "    Acme",
+            "      Call Acme",
+            "        Find number"
+        ]
+    );
+    assert_eq!(
+        show_focused(&k, Perspective::Projects, Focus::Folder(clients)),
+        [
+            "[Work]",
+            "  [Clients]",
+            "    Acme",
+            "      Call Acme",
+            "        Find number"
+        ]
+    );
+    // A project: only it, under its folders.
+    assert_eq!(
+        show_focused(&k, Perspective::Projects, Focus::Project(paint)),
+        ["[Home]", "  Paint", "    Buy paint"]
+    );
+    assert_eq!(
+        show_focused(&k, Perspective::Flagged, Focus::Project(loose)),
+        ["Loose end"]
+    );
+    // Inbox items are in no project, so never in a focus.
+    assert_eq!(
+        show_focused(&k, Perspective::Flagged, on_work),
+        ["Call Acme", "  Find number"]
+    );
+    assert!(show_focused(&k, Perspective::Inbox, on_work).is_empty());
+    assert_eq!(
+        show_focused(&k, Perspective::Tags, Focus::Project(paint)),
+        ["<Phone>", "  Buy paint"]
+    );
+    // Gone: the focus no longer exists.
+    k.t(paint).deleted = true;
+    assert!(!Focus::Project(paint).exists(&k.snap));
+    assert!(Focus::Folder(home).exists(&k.snap));
+}
+
+#[test]
+fn recent_soon_and_only_waiting() {
+    let mut k = Kit::new();
+    let p = k.project("P", ProjectType::Parallel);
+    let old = k.action(Some(p), "Done long ago");
+    k.t(old).status = TaskStatus::Completed;
+    k.t(old).completed_at = Some(ts("2026-12-01T10:00:00Z"));
+    let fresh = k.action(Some(p), "Done this week");
+    k.t(fresh).status = TaskStatus::Completed;
+    k.t(fresh).completed_at = Some(ts("2026-12-12T10:00:00Z"));
+    let dropped = k.action(Some(p), "Dropped today");
+    k.t(dropped).status = TaskStatus::Dropped;
+    k.t(dropped).dropped_at = Some(ts("2026-12-18T08:00:00Z"));
+    // Its parent was completed recently: it follows the parent.
+    let done_group = k.action(Some(p), "Group done yesterday");
+    k.t(done_group).status = TaskStatus::Completed;
+    k.t(done_group).completed_at = Some(ts("2026-12-17T08:00:00Z"));
+    k.action(Some(done_group), "Step");
+    let soon = k.action(Some(p), "Starts in 3 days");
+    k.t(soon).start_date = Some(d(2026, 12, 21));
+    let later = k.action(Some(p), "Starts next month");
+    k.t(later).start_date = Some(d(2027, 1, 20));
+    let waiting = k.action(Some(p), "Waiting on Sam");
+    k.t(waiting).waiting = true;
+    k.action(Some(p), "Plain");
+
+    let with = |t: Toggles| show(&k, Perspective::Projects, t);
+    assert_eq!(with(NONE), ["P", "  Plain"]);
+    // The week counts today and the 6 days before: the 12th is in.
+    assert_eq!(
+        with(Toggles {
+            completed: DoneShow::Recent,
+            ..NONE
+        }),
+        [
+            "P",
+            "  Done this week",
+            "  Dropped today",
+            "  Group done yesterday",
+            "    Step",
+            "  Plain"
+        ]
+    );
+    assert_eq!(
+        with(Toggles {
+            deferred: DeferredShow::Soon,
+            ..NONE
+        }),
+        ["P", "  Starts in 3 days", "  Plain"]
+    );
+    assert_eq!(
+        with(Toggles {
+            waiting: WaitingShow::Only,
+            ..NONE
+        }),
+        ["P", "  Waiting on Sam"]
+    );
+    assert_eq!(
+        show(
+            &k,
+            Perspective::Forecast,
+            Toggles {
+                deferred: DeferredShow::Soon,
+                ..NONE
+            }
+        ),
+        ["# Upcoming", "Starts in 3 days"]
     );
 }

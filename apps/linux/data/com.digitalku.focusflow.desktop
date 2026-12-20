@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=FocusFlow
+Comment=Plan and do your tasks, local first
+Exec=focusflow
+Icon=com.digitalku.focusflow
+Terminal=false
+Categories=Office;ProjectManagement;
+StartupNotify=true

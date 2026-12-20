@@ -1,7 +1,14 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <gresources>
-  <gresource prefix="/id/digitalku/FocusFlow/icons/scalable/actions">
+  <gresource prefix="/com/digitalku/focusflow/icons/scalable/actions">
     <file preprocess="xml-stripblanks" alias="ff-tag-symbolic.svg">icons/ff-tag-symbolic.svg</file>
     <file preprocess="xml-stripblanks" alias="ff-filter-symbolic.svg">icons/ff-filter-symbolic.svg</file>
+    <file preprocess="xml-stripblanks" alias="ff-waiting-symbolic.svg">icons/ff-waiting-symbolic.svg</file>
+    <file preprocess="xml-stripblanks" alias="ff-project-parallel-symbolic.svg">icons/ff-project-parallel-symbolic.svg</file>
+    <file preprocess="xml-stripblanks" alias="ff-project-sequential-symbolic.svg">icons/ff-project-sequential-symbolic.svg</file>
+    <file preprocess="xml-stripblanks" alias="ff-project-single-symbolic.svg">icons/ff-project-single-symbolic.svg</file>
+  </gresource>
+  <gresource prefix="/com/digitalku/focusflow/icons/scalable/apps">
+    <file preprocess="xml-stripblanks" alias="com.digitalku.focusflow.svg">icons/com.digitalku.focusflow.svg</file>
   </gresource>
 </gresources>

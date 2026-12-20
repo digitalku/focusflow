@@ -12,17 +12,32 @@ use focusflow_core::compute::Kind;
 use focusflow_core::model::Energy;
 use focusflow_core::model::{Task, TaskStatus};
 use focusflow_core::ops::Outcome;
-use focusflow_core::views::{EnergyFilter, Filter, Item, Perspective, Toggles, View};
+
+use crate::model::BulkStatus;
+use focusflow_core::views::{
+    DeferredShow, DoneShow, EnergyFilter, Filter, Focus, Item, Perspective, Toggles, View,
+    WaitingShow,
+};
 use focusflow_store::Store;
 use focusflow_sync::{ConnectChoice, DeviceMeta, SyncOutcome};
 use gtk::{gdk, gio, glib};
 use uuid::Uuid;
 
 use crate::inspector::Inspector;
-use crate::model::{Model, ModelError, Place};
+use crate::model::{Model, ModelError, Place, Spot};
+use crate::openrow::{Edit, Target};
 use crate::paths::Paths;
 use crate::rows::{self, RowAction, RowData};
 use crate::sync::Sync;
+use crate::viewstate;
+
+mod backup;
+mod draft;
+mod dropbox;
+mod laravel; // temporary: see window/laravel.rs
+mod multi;
+mod projcol;
+mod rowctl;
 
 /// After a local change, wait this long for more before syncing.
 const SYNC_AFTER_CHANGE: Duration = Duration::from_secs(3);
@@ -44,51 +59,71 @@ pub enum Selection {
     Tag(Uuid),
 }
 
-const NAV: [(Nav, &str, &str); 9] = [
+/// The perspectives in the rail: what it opens, its title, icon, the
+/// short label under the icon, and its color (CSS `ff-rail-<color>`).
+const NAV: [(Nav, &str, &str, &str, &str); 9] = [
     (
         Nav::Perspective(Perspective::Inbox),
         "Inbox",
         "mail-unread-symbolic",
-    ),
-    (
-        Nav::Perspective(Perspective::Projects),
-        "Projects",
-        "folder-symbolic",
-    ),
-    (
-        Nav::Perspective(Perspective::Tags),
-        "Tags",
-        "ff-tag-symbolic",
+        "Inbox",
+        "inbox",
     ),
     (
         Nav::Perspective(Perspective::Forecast),
         "Forecast",
         "x-office-calendar-symbolic",
+        "Forecast",
+        "forecast",
+    ),
+    (
+        Nav::Perspective(Perspective::Projects),
+        "Projects",
+        "folder-symbolic",
+        "Projects",
+        "projects",
+    ),
+    (
+        Nav::Perspective(Perspective::Tags),
+        "Tags",
+        "ff-tag-symbolic",
+        "Tags",
+        "tags",
     ),
     (
         Nav::Perspective(Perspective::Flagged),
         "Flagged",
         "emoji-flags-symbolic",
+        "Flagged",
+        "flagged",
     ),
     (
         Nav::Perspective(Perspective::NoDate),
         "No Date",
         "night-light-symbolic",
+        "No Date",
+        "nodate",
     ),
     (
         Nav::Perspective(Perspective::Review),
         "Review",
         "document-open-recent-symbolic",
+        "Review",
+        "review",
     ),
     (
         Nav::Perspective(Perspective::Completed),
         "Completed",
         "object-select-symbolic",
+        "Completed",
+        "completed",
     ),
     (
         Nav::RecentlyDeleted,
         "Recently deleted",
         "user-trash-symbolic",
+        "Deleted",
+        "deleted",
     ),
 ];
 
@@ -97,19 +132,28 @@ pub struct Ui {
     toasts: adw::ToastOverlay,
     nav_list: gtk::ListBox,
     nav_counts: Vec<gtk::Label>,
+    add_menu: gio::Menu,
+    /// The folder and project column beside the Projects list.
+    project_pane: gtk::Box,
+    project_list: gtk::ListBox,
     title: adw::WindowTitle,
     split: adw::OverlaySplitView,
     list_store: gio::ListStore,
-    selection: gtk::SingleSelection,
+    selection: gtk::MultiSelection,
+    /// Whether a selected task row opens: only when it is selected alone.
+    open_gate: rows::OpenGate,
     list_view: gtk::ListView,
+    list_scroll: gtk::ScrolledWindow,
+    /// Over the list: the line that shows where a dragged row will land.
+    drop_overlay: gtk::Overlay,
+    drop_line: gtk::Box,
     list_stack: gtk::Stack,
     empty: adw::StatusPage,
-    quick_add: gtk::Entry,
     search_bar: gtk::SearchBar,
     search_entry: gtk::SearchEntry,
-    show_deferred: gtk::CheckButton,
-    show_completed: gtk::CheckButton,
-    show_waiting: gtk::CheckButton,
+    show_deferred: adw::ToggleGroup,
+    show_completed: adw::ToggleGroup,
+    show_waiting: adw::ToggleGroup,
     toggles_button: gtk::MenuButton,
     filter_button: gtk::MenuButton,
     filter_energy: gtk::DropDown,
@@ -117,6 +161,7 @@ pub struct Ui {
     filter_clear: gtk::Button,
     sync_button: gtk::Button,
     banner: adw::Banner,
+    focus_banner: adw::Banner,
 }
 
 pub struct App {
@@ -130,15 +175,34 @@ pub struct App {
     toggles: RefCell<HashMap<Perspective, Toggles>>,
     /// The quick filter (domain-model §3.6): stays while switching views.
     filter: RefCell<Filter>,
+    /// Focus (§3.6): one folder or project, also kept while switching.
+    focus: Cell<Option<Focus>>,
     search: RefCell<String>,
     collapsed: RefCell<HashSet<Uuid>>,
     rows: RefCell<Vec<RowData>>,
+    /// Scrolling while a row is dragged near an edge: pixels per tick, and
+    /// whether the tick runs.
+    scroll_speed: Cell<f64>,
+    scrolling: Cell<bool>,
     /// True while the list is being rebuilt (selection signals are ours).
     refreshing: Cell<bool>,
     sync_soon: RefCell<Option<glib::SourceId>>,
     last_sync: Cell<Option<Instant>>,
     last_sync_error: RefCell<Option<String>>,
     asking_choice: Cell<bool>,
+    /// A Dropbox sync is running on a worker thread.
+    syncing: Cell<bool>,
+    /// Another sync was asked for meanwhile.
+    sync_again: Cell<bool>,
+    /// Keeps the app running after its window closed, until the last sync ends.
+    closing_hold: RefCell<Option<gio::ApplicationHoldGuard>>,
+    /// The open new-task row.
+    draft: RefCell<Option<draft::Draft>>,
+    /// The folder or project picked in the Projects column.
+    project_scope: Cell<Option<Focus>>,
+    project_lines: RefCell<Vec<crate::model::TreeLine>>,
+    filling_column: Cell<bool>,
+    column_just_picked: Cell<bool>,
 }
 
 impl App {
@@ -150,12 +214,14 @@ impl App {
         let store = Store::open(&paths.db(), device)
             .map_err(|e| format!("Cannot open {}: {e}", paths.db().display()))?;
         let model = Model::new(store).map_err(|e| e.to_string())?;
+        let saved = viewstate::load(model.store());
+        let focus = saved.focus.and_then(|id| Focus::of(&model.snap, id));
         let meta = DeviceMeta {
             name: glib::host_name().to_string(),
             platform: "linux".into(),
             app_version: env!("CARGO_PKG_VERSION").into(),
         };
-        let sync = Sync::new(&model, meta.clone()).map_err(|e| e.to_string())?;
+        let sync = Sync::new(&model, meta.clone(), &paths.data_dir).map_err(|e| e.to_string())?;
         let ui = build_ui(app);
         let inspector = Inspector::new();
         ui.split.set_sidebar(Some(&inspector.root));
@@ -168,17 +234,31 @@ impl App {
             ui,
             inspector,
             nav: Cell::new(Nav::Perspective(Perspective::Inbox)),
-            toggles: RefCell::new(HashMap::new()),
-            filter: RefCell::new(Filter::default()),
+            toggles: RefCell::new(saved.toggles),
+            filter: RefCell::new(saved.filter),
+            focus: Cell::new(focus),
             search: RefCell::new(String::new()),
             collapsed: RefCell::new(HashSet::new()),
             rows: RefCell::new(Vec::new()),
+            scroll_speed: Cell::new(0.0),
+            scrolling: Cell::new(false),
             refreshing: Cell::new(false),
             sync_soon: RefCell::new(None),
             last_sync: Cell::new(None),
             last_sync_error: RefCell::new(None),
             asking_choice: Cell::new(false),
+            syncing: Cell::new(false),
+            sync_again: Cell::new(false),
+            closing_hold: RefCell::new(None),
+            draft: RefCell::new(None),
+            project_scope: Cell::new(None),
+            project_lines: RefCell::new(Vec::new()),
+            filling_column: Cell::new(false),
+            column_just_picked: Cell::new(false),
         });
+        this.ui
+            .split
+            .set_show_sidebar(saved.inspector.unwrap_or(true));
         connect(&this);
         Inspector::connect(&this);
         this.ui
@@ -186,6 +266,7 @@ impl App {
             .select_row(this.ui.nav_list.row_at_index(0).as_ref());
         this.refresh();
         this.update_sync_button();
+        this.load_dropbox_sign_in();
         Ok(this)
     }
 
@@ -251,9 +332,9 @@ impl App {
 
     fn confirm_complete_all(self: &Rc<Self>, id: Uuid, remaining: usize) {
         let body = if remaining == 1 {
-            "1 step is not done yet. Complete it too?".to_string()
+            "1 subtask is not done yet. Complete it too?".to_string()
         } else {
-            format!("{remaining} steps are not done yet. Complete them too?")
+            format!("{remaining} subtasks are not done yet. Complete them too?")
         };
         let dialog = adw::AlertDialog::new(Some("Complete all?"), Some(&body));
         dialog.add_response("cancel", "Cancel");
@@ -347,7 +428,7 @@ impl App {
             return None;
         }
         let rows = self.rows.borrow();
-        let i = self.ui.selection.selected() as usize;
+        let i = self.selected_index() as usize;
         let depth = match rows.get(i)? {
             RowData::Tag { id, .. } => return Some(*id),
             RowData::Task(t) => t.depth,
@@ -360,6 +441,16 @@ impl App {
     }
 
     fn place_and_flag(&self) -> (Place, bool) {
+        let (place, flagged) = self.place_and_flag_unfocused();
+        // Focused on a project: new tasks go there, not to the Inbox, so they
+        // stay in sight. The Inbox itself still takes them.
+        match (place, self.focus_in(self.nav.get())) {
+            (Place::Inbox, Some(Focus::Project(p))) => (Place::Under(p), flagged),
+            _ => (place, flagged),
+        }
+    }
+
+    fn place_and_flag_unfocused(&self) -> (Place, bool) {
         match self.nav.get() {
             Nav::Perspective(Perspective::Projects) => {
                 let m = self.model.borrow();
@@ -371,6 +462,7 @@ impl App {
                         s.project_id
                     }
                 });
+                let project = project.or_else(|| self.scoped_project());
                 (project.map_or(Place::Inbox, Place::Under), false)
             }
             Nav::Perspective(Perspective::Flagged) => (Place::Inbox, true),
@@ -378,15 +470,70 @@ impl App {
         }
     }
 
-    fn add_from_quick_entry(self: &Rc<Self>) {
-        let text = self.ui.quick_add.text().trim().to_string();
-        if text.is_empty() {
+    /// Indent (`true`) or outdent the selected action.
+    fn shift_selected(self: &Rc<Self>, indent: bool) {
+        let Some(id) = self.selected_task() else {
             return;
-        }
-        let (place, flagged, tags) = self.place_for_new();
-        if let Some(id) = self.act(|m| m.add_from_text(&text, place, flagged, &tags)) {
-            self.ui.quick_add.set_text("");
+        };
+        let parent = self.model.borrow().snap.task(id).and_then(|t| t.parent_id);
+        let moved = self.act(|m| if indent { m.indent(id) } else { m.outdent(id) });
+        if moved == Some(true) {
+            // The new parent shows its steps.
+            if indent && let Some(p) = self.model.borrow().snap.task(id).and_then(|t| t.parent_id) {
+                self.collapsed.borrow_mut().remove(&p);
+            }
+            let _ = parent;
+            self.refresh();
             self.select(Selection::Task(id));
+        }
+    }
+
+    /// Move an item from a drag and drop, or a menu.
+    pub fn move_item(self: &Rc<Self>, what: Item, spot: Spot) {
+        let back = self.model.borrow().spot_of(what);
+        if self.move_quietly(what, spot) {
+            self.toast_moved(what, back);
+        }
+    }
+
+    /// "Moved …", with Undo when there is a place to go back to.
+    fn toast_moved(self: &Rc<Self>, what: Item, back: Option<Spot>) {
+        let name = {
+            let m = self.model.borrow();
+            match what {
+                Item::Task(id) => m.snap.task(id).map(|t| t.title.clone()),
+                Item::Folder(id) => m.snap.folder(id).map(|f| f.name.clone()),
+                Item::Tag(_) => None,
+            }
+            .unwrap_or_default()
+        };
+        let toast = adw::Toast::new(&glib::markup_escape_text(&format!("Moved “{name}”")));
+        if let Some(back) = back {
+            toast.set_button_label(Some("Undo"));
+            let me = self.clone();
+            toast.connect_button_clicked(move |_| {
+                me.move_quietly(what, back);
+            });
+        }
+        self.ui.toasts.add_toast(toast);
+    }
+
+    /// Move without a toast; whether it moved.
+    fn move_quietly(self: &Rc<Self>, what: Item, spot: Spot) -> bool {
+        if self.act(|m| m.move_item(what, spot)) == Some(true) {
+            if let Spot::Into(Item::Task(p) | Item::Folder(p)) = spot {
+                self.collapsed.borrow_mut().remove(&p);
+                self.refresh();
+            }
+            let sel = match what {
+                Item::Task(id) => Selection::Task(id),
+                Item::Folder(id) => Selection::Folder(id),
+                Item::Tag(id) => Selection::Tag(id),
+            };
+            self.select(sel);
+            true
+        } else {
+            false
         }
     }
 
@@ -431,21 +578,25 @@ impl App {
         }
     }
 
+    /// A new project, in the selected folder or the one picked beside
+    /// Projects; it is then picked there, ready for its first actions.
     fn new_project(self: &Rc<Self>) {
-        let folder = self.selected_folder();
+        let folder = self.selected_folder().or_else(|| self.scoped_folder());
         self.ask_name("New project", move |me, name| {
             me.go(Nav::Perspective(Perspective::Projects));
             if let Some(id) = me.act(|m| m.add_project(&name, folder)) {
+                me.pick_in_column(Focus::Project(id));
                 me.select(Selection::Task(id));
             }
         });
     }
 
     fn new_folder(self: &Rc<Self>) {
-        let parent = self.selected_folder();
+        let parent = self.selected_folder().or_else(|| self.scoped_folder());
         self.ask_name("New folder", move |me, name| {
             me.go(Nav::Perspective(Perspective::Projects));
             if let Some(id) = me.act(|m| m.add_folder(&name, parent)) {
+                me.pick_in_column(Focus::Folder(id));
                 me.select(Selection::Folder(id));
             }
         });
@@ -467,13 +618,125 @@ impl App {
     // -----------------------------------------------------------------------
     // Drawing
 
-    /// A perspective as the list shows it: toggles, then the quick filter.
+    /// A perspective as the list shows it: toggles, the quick filter,
+    /// Focus, then the folder or project picked beside Projects.
     fn view_of(&self, m: &Model, p: Perspective) -> View {
-        m.narrow(m.view(p, self.toggles_for(p)), &self.filter.borrow())
+        let mut view = m.narrow(m.view(p, self.toggles_for(p)), &self.filter.borrow());
+        if let Some(f) = self.focus_in(Nav::Perspective(p)) {
+            view = m.focus(view, f);
+        }
+        // The folder or project picked in the column beside Projects.
+        if p == Perspective::Projects
+            && let Some(s) = self.project_scope.get()
+        {
+            view = m.focus(view, s);
+        }
+        view
+    }
+
+    /// The focus where it applies: not in the Inbox (its items are in no
+    /// project) or Recently deleted. Search looks everywhere.
+    fn focus_in(&self, nav: Nav) -> Option<Focus> {
+        match nav {
+            Nav::Perspective(Perspective::Inbox) | Nav::RecentlyDeleted => None,
+            Nav::Perspective(_) if !self.search.borrow().trim().is_empty() => None,
+            Nav::Perspective(_) => self.focus.get(),
+        }
+    }
+
+    /// The focused folder or project, for the inspector's Focus buttons.
+    pub fn focus_id(&self) -> Option<Uuid> {
+        self.focus.get().map(Focus::id)
+    }
+
+    /// What Focus would narrow to from the selection: a folder, a project,
+    /// or the project of the selected action.
+    fn focus_target(&self) -> Option<Focus> {
+        let m = self.model.borrow();
+        match self.inspector.current()? {
+            Selection::Folder(id) => Focus::of(&m.snap, id),
+            Selection::Task(id) => {
+                let s = m.computed.get(id)?;
+                let project = if s.kind == Kind::Project {
+                    id
+                } else {
+                    s.project_id?
+                };
+                Focus::of(&m.snap, project)
+            }
+            Selection::Tag(_) => None,
+        }
+    }
+
+    /// Focus on the selection, or unfocus when it is already the focus.
+    fn toggle_focus(self: &Rc<Self>) {
+        match self.focus_target() {
+            Some(t) if self.focus.get() != Some(t) => self.set_focus(Some(t)),
+            _ if self.focus.get().is_some() => self.set_focus(None),
+            _ => self.toast("Select a project or folder to focus on it"),
+        }
+    }
+
+    fn set_focus(self: &Rc<Self>, focus: Option<Focus>) {
+        self.focus.set(focus);
+        self.save_view_state(|s| viewstate::save_focus(s, focus.map(Focus::id)));
+        self.refresh();
+    }
+
+    /// Save device view state. Failing to is not worth interrupting for.
+    fn save_view_state(&self, f: impl FnOnce(&Store) -> Result<(), focusflow_store::StoreError>) {
+        if let Err(e) = f(self.model.borrow().store()) {
+            eprintln!("focusflow: cannot save the view state: {e}");
+        }
+    }
+
+    fn save_filter(&self) {
+        let filter = self.filter.borrow().clone();
+        self.save_view_state(|s| viewstate::save_filter(s, &filter));
+    }
+
+    /// The Focus banner: what is focused, and whether this view uses it.
+    /// A focus whose folder or project is gone ends.
+    fn update_focus_ui(&self, nav: Nav) {
+        let gone = {
+            let m = self.model.borrow();
+            self.focus.get().filter(|f| !f.exists(&m.snap))
+        };
+        if gone.is_some() {
+            self.focus.set(None);
+            self.save_view_state(|s| viewstate::save_focus(s, None));
+        }
+        let Some(focus) = self.focus.get() else {
+            self.ui.focus_banner.set_revealed(false);
+            return;
+        };
+        let name = {
+            let m = self.model.borrow();
+            match focus {
+                Focus::Folder(id) => m.snap.folder(id).map(|f| f.name.clone()),
+                Focus::Project(id) => m.snap.task(id).map(|t| t.title.clone()),
+            }
+            .unwrap_or_default()
+        };
+        let note = match nav {
+            _ if self.focus_in(nav).is_some() => "",
+            Nav::Perspective(Perspective::Inbox) => " · the Inbox shows everything",
+            Nav::RecentlyDeleted => " · not used here",
+            Nav::Perspective(_) => " · search looks everywhere",
+        };
+        self.ui
+            .focus_banner
+            .set_title(&glib::markup_escape_text(&format!("Focus: {name}{note}")));
+        self.ui.focus_banner.set_revealed(true);
     }
 
     fn toggles_for(&self, p: Perspective) -> Toggles {
-        self.toggles.borrow().get(&p).copied().unwrap_or_default()
+        // What the user chose for this perspective, kept until changed.
+        self.toggles
+            .borrow()
+            .get(&p)
+            .copied()
+            .unwrap_or(Toggles::STARTING)
     }
 
     fn go(self: &Rc<Self>, nav: Nav) {
@@ -489,7 +752,8 @@ impl App {
             return;
         }
         self.nav.set(nav);
-        self.ui.quick_add.set_visible(nav != Nav::RecentlyDeleted);
+        self.draft.take();
+        fill_add_menu(&self.ui.add_menu, nav);
         // The inspector follows the list: close it when the selected item is
         // not in the new perspective.
         if let Some(sel) = self.inspector.current()
@@ -510,9 +774,18 @@ impl App {
         let nav = self.nav.get();
         let query = self.search.borrow().clone();
         let searching = !query.trim().is_empty();
+        self.update_project_column(nav, searching);
+        // The folder or project picked beside Projects stays open.
+        let scope = match nav {
+            Nav::Perspective(Perspective::Projects) if !searching => self.project_scope.get(),
+            _ => None,
+        };
         let (rows, title) = {
             let m = self.model.borrow();
-            let collapsed = self.collapsed.borrow();
+            let mut collapsed = self.collapsed.borrow().clone();
+            if let Some(s) = scope {
+                collapsed.remove(&s.id());
+            }
             if searching {
                 (
                     rows::rows_for(&m, &m.search(&query), &collapsed, false),
@@ -522,17 +795,27 @@ impl App {
                 match nav {
                     Nav::Perspective(p) => {
                         let view = self.view_of(&m, p);
+                        let rows = rows::rows_for(
+                            &m,
+                            &view,
+                            &collapsed,
+                            matches!(p, Perspective::Projects | Perspective::Inbox),
+                        );
                         (
-                            rows::rows_for(
-                                &m,
-                                &view,
-                                &collapsed,
-                                matches!(p, Perspective::Projects | Perspective::Inbox),
-                            ),
-                            NAV.iter()
-                                .find(|(n, ..)| *n == nav)
-                                .map(|(_, t, _)| t.to_string())
-                                .unwrap_or_default(),
+                            match scope {
+                                Some(s) => self.rows_in_scope(rows, s),
+                                None => rows,
+                            },
+                            match p {
+                                Perspective::Projects => self.project_scope_title(),
+                                _ => None,
+                            }
+                            .or_else(|| {
+                                NAV.iter()
+                                    .find(|(n, ..)| *n == nav)
+                                    .map(|(_, t, ..)| t.to_string())
+                            })
+                            .unwrap_or_default(),
                         )
                     }
                     Nav::RecentlyDeleted => (
@@ -542,24 +825,29 @@ impl App {
                 }
             }
         };
+        self.update_focus_ui(nav);
         let filtered =
             !searching && nav != Nav::RecentlyDeleted && !self.filter.borrow().is_empty();
+        let focused = self.focus_in(nav).is_some();
         let count = match rows.iter().filter(|r| r.task_id().is_some()).count() {
-            0 => String::new(),
-            1 => "1 item".into(),
-            n => format!("{n} items"),
+            0 => None,
+            1 => Some("1 item".to_string()),
+            n => Some(format!("{n} items")),
         };
+        let subtitle: Vec<String> = [
+            focused.then(|| "Focused".to_string()),
+            filtered.then(|| "Filtered".to_string()),
+            count,
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
         self.ui.title.set_title(&title);
-        self.ui
-            .title
-            .set_subtitle(&match (filtered, count.is_empty()) {
-                (true, true) => "Filtered".to_string(),
-                (true, false) => format!("Filtered · {count}"),
-                (false, _) => count,
-            });
+        self.ui.title.set_subtitle(&subtitle.join(" · "));
         self.update_filter_ui(nav, searching);
         self.update_toggles_ui(nav, searching);
         self.update_counts();
+        let rows = self.with_draft(rows);
         self.set_rows(rows);
 
         let empty = self.rows.borrow().is_empty();
@@ -567,17 +855,24 @@ impl App {
             .list_stack
             .set_visible_child_name(if empty { "empty" } else { "list" });
         if empty {
-            let (t, d) = if searching {
+            let (t, d) = if let Some(s) = scope {
+                match s {
+                    Focus::Project(_) => ("No actions yet", "Press n or + to add one."),
+                    Focus::Folder(_) => ("Empty folder", "Add a project with New Project below."),
+                }
+            } else if searching {
                 ("No matches", "Nothing has that in its title or note.")
             } else if filtered {
                 (
                     "Nothing matches the filter",
                     "Clear the filter to see everything.",
                 )
+            } else if focused {
+                ("Nothing here in the focus", "Unfocus to see everything.")
             } else {
                 match nav {
                     Nav::Perspective(Perspective::Inbox) => {
-                        ("Inbox is empty", "Type a task above and press Enter.")
+                        ("Inbox is empty", "Press n or + to add a task.")
                     }
                     Nav::RecentlyDeleted => {
                         ("Nothing deleted", "Deleted tasks stay here for 30 days.")
@@ -593,19 +888,8 @@ impl App {
             self.ui.empty.set_description(Some(d));
         }
 
-        // Keep the selection on the same item, or close the inspector.
-        let sel = self.inspector.current();
-        let index = sel.and_then(|s| self.index_of(s));
-        self.refreshing.set(true);
-        match index {
-            Some(i) => self.ui.selection.set_selected(i as u32),
-            None => self.ui.selection.set_selected(gtk::INVALID_LIST_POSITION),
-        }
-        self.refreshing.set(false);
-        let still_there = sel.is_some_and(|s| self.exists(s));
-        let shown = if still_there { sel } else { None };
-        self.inspector.load(self, shown);
-        self.ui.split.set_show_sidebar(shown.is_some());
+        // Keep the selection on the same items, or close the inspector.
+        self.keep_selection();
     }
 
     fn exists(&self, sel: Selection) -> bool {
@@ -684,7 +968,10 @@ impl App {
                     | Perspective::Review
                     | Perspective::Forecast),
                 ) => {
-                    let view = m.view(*p, Toggles::default());
+                    let mut view = m.view(*p, Toggles::default());
+                    if let Some(f) = self.focus_in(*nav) {
+                        view = m.focus(view, f);
+                    }
                     let sections = if *p == Perspective::Forecast {
                         // Overdue and Today: what needs attention now.
                         view.sections
@@ -718,35 +1005,40 @@ impl App {
 
     fn update_toggles_ui(&self, nav: Nav, searching: bool) {
         let offered = match nav {
-            Nav::Perspective(p) if !searching => p.toggles(),
-            _ => Toggles::default(),
+            Nav::Perspective(p) if !searching => p.offers(),
+            _ => Default::default(),
         };
-        let any = offered.show_deferred || offered.show_completed || offered.show_waiting;
+        let any = offered.deferred || offered.completed || offered.waiting;
         self.ui.toggles_button.set_sensitive(any);
         let current = match nav {
-            Nav::Perspective(p) => self.toggles_for(p),
+            Nav::Perspective(p) => self.toggles_for(p).within(offered),
             Nav::RecentlyDeleted => Toggles::default(),
         };
         self.refreshing.set(true);
-        for (button, on, offered) in [
-            (
-                &self.ui.show_deferred,
-                current.show_deferred,
-                offered.show_deferred,
-            ),
-            (
-                &self.ui.show_completed,
-                current.show_completed,
-                offered.show_completed,
-            ),
-            (
-                &self.ui.show_waiting,
-                current.show_waiting,
-                offered.show_waiting,
-            ),
+        let deferred = match current.deferred {
+            DeferredShow::Hide => 0,
+            DeferredShow::Soon => 1,
+            DeferredShow::All => 2,
+        };
+        let completed = match current.completed {
+            DoneShow::Hide => 0,
+            DoneShow::Recent => 1,
+            DoneShow::All => 2,
+        };
+        let waiting = match current.waiting {
+            WaitingShow::Hide => 0,
+            WaitingShow::Show => 1,
+            WaitingShow::Only => 2,
+        };
+        for (group, at, offered) in [
+            (&self.ui.show_deferred, deferred, offered.deferred),
+            (&self.ui.show_completed, completed, offered.completed),
+            (&self.ui.show_waiting, waiting, offered.waiting),
         ] {
-            button.set_active(on && offered);
-            button.set_sensitive(offered);
+            if group.active() != at {
+                group.set_active(at);
+            }
+            group.set_sensitive(offered);
         }
         self.refreshing.set(false);
     }
@@ -756,14 +1048,25 @@ impl App {
             return;
         }
         if let Nav::Perspective(p) = self.nav.get() {
-            self.toggles.borrow_mut().insert(
-                p,
-                Toggles {
-                    show_deferred: self.ui.show_deferred.is_active(),
-                    show_completed: self.ui.show_completed.is_active(),
-                    show_waiting: self.ui.show_waiting.is_active(),
+            let t = Toggles {
+                deferred: match self.ui.show_deferred.active() {
+                    1 => DeferredShow::Soon,
+                    2 => DeferredShow::All,
+                    _ => DeferredShow::Hide,
                 },
-            );
+                completed: match self.ui.show_completed.active() {
+                    1 => DoneShow::Recent,
+                    2 => DoneShow::All,
+                    _ => DoneShow::Hide,
+                },
+                waiting: match self.ui.show_waiting.active() {
+                    1 => WaitingShow::Show,
+                    2 => WaitingShow::Only,
+                    _ => WaitingShow::Hide,
+                },
+            };
+            self.toggles.borrow_mut().insert(p, t);
+            self.save_view_state(|s| viewstate::save_toggles(s, p, t));
             self.refresh();
         }
     }
@@ -771,12 +1074,15 @@ impl App {
     /// The filter button: off where it does not apply, highlighted when set.
     /// Tags deleted since are dropped from the filter.
     fn update_filter_ui(&self, nav: Nav, searching: bool) {
-        {
+        let dropped = {
             let m = self.model.borrow();
-            self.filter
-                .borrow_mut()
-                .tags
-                .retain(|t| m.snap.tag(*t).is_some());
+            let mut f = self.filter.borrow_mut();
+            let before = f.tags.len();
+            f.tags.retain(|t| m.snap.tag(*t).is_some());
+            f.tags.len() != before
+        };
+        if dropped {
+            self.save_filter();
         }
         let applies = !searching && nav != Nav::RecentlyDeleted;
         self.ui.filter_button.set_sensitive(applies);
@@ -826,6 +1132,7 @@ impl App {
                         f.tags.push(id);
                     }
                 }
+                me.save_filter();
                 me.refresh();
             });
             tags_box.append(&check);
@@ -843,39 +1150,25 @@ impl App {
             4 => Some(EnergyFilter::Is(Energy::High)),
             _ => None,
         };
+        self.save_filter();
         self.refresh();
     }
 
     fn clear_filter(self: &Rc<Self>) {
         self.filter.replace(Filter::default());
+        self.save_filter();
         self.fill_filter();
         self.refresh();
     }
 
     fn select(self: &Rc<Self>, sel: Selection) {
         if let Some(i) = self.index_of(sel) {
-            self.ui.selection.set_selected(i as u32);
+            self.select_only(i as u32);
             self.ui
                 .list_view
                 .scroll_to(i as u32, gtk::ListScrollFlags::NONE, None);
         }
         self.inspector.load(self, Some(sel));
-        self.ui.split.set_show_sidebar(true);
-    }
-
-    fn selection_changed(self: &Rc<Self>) {
-        if self.refreshing.get() {
-            return;
-        }
-        let i = self.ui.selection.selected();
-        let sel = self.rows.borrow().get(i as usize).and_then(|r| match r {
-            RowData::Task(t) => Some(Selection::Task(t.id)),
-            RowData::Folder { id, .. } => Some(Selection::Folder(*id)),
-            RowData::Tag { id, .. } => Some(Selection::Tag(*id)),
-            _ => None,
-        });
-        self.inspector.load(self, sel);
-        self.ui.split.set_show_sidebar(sel.is_some());
     }
 
     fn row_action(self: &Rc<Self>, action: RowAction) {
@@ -890,6 +1183,8 @@ impl App {
                 }
                 self.refresh();
             }
+            RowAction::Edit(Target::Task(id), e) => self.edit_from_row(id, e),
+            RowAction::Edit(Target::Draft, e) => self.edit_draft(e),
             RowAction::Restore(id) => {
                 if let Some(ids) = self.act(|m| m.restore(id)) {
                     self.toast(&match ids.len() {
@@ -901,12 +1196,102 @@ impl App {
         }
     }
 
+    /// A change from a task's open row.
+    fn edit_from_row(self: &Rc<Self>, id: Uuid, e: Edit) {
+        match e {
+            Edit::Start(d) => self.edit_task(id, move |t| t.start_date = d),
+            Edit::Due(d) => self.edit_task(id, move |t| t.due_date = d),
+            Edit::Repeat(r) => self.edit_task(id, move |t| t.repeat = r),
+            Edit::Flag(on) => self.edit_task(id, move |t| t.flagged = on),
+            Edit::Note(note) => self.edit_task(id, move |t| t.note = note),
+            Edit::Tags => {
+                if self.inspector.current() != Some(Selection::Task(id)) {
+                    self.select(Selection::Task(id));
+                }
+                self.ui.split.set_show_sidebar(true);
+                self.inspector.pick_tag();
+            }
+            Edit::Projects(popover) => {
+                let current = self.model.borrow().project_of(id).map(|p| p.id);
+                self.fill_project_picker(&popover, Some(current), move |me, to| {
+                    me.act(|m| m.move_task(id, to));
+                });
+            }
+        }
+    }
+
+    /// Fill a project picker: the Inbox, then the projects still to do,
+    /// with `current` marked (`Some(None)` is the Inbox; `None` marks none).
+    /// Picking one closes it and calls `pick`.
+    pub(crate) fn fill_project_picker(
+        self: &Rc<Self>,
+        popover: &gtk::Popover,
+        current: Option<Option<Uuid>>,
+        pick: impl Fn(&Rc<Self>, Option<Uuid>) + 'static,
+    ) {
+        let mut places: Vec<(Option<Uuid>, String)> = vec![(None, "Inbox".into())];
+        places.extend(
+            self.model
+                .borrow()
+                .projects()
+                .into_iter()
+                .map(|(id, name)| (Some(id), name)),
+        );
+        let list = gtk::ListBox::builder()
+            .selection_mode(gtk::SelectionMode::None)
+            .activate_on_single_click(true)
+            .build();
+        list.add_css_class("navigation-sidebar");
+        for (id, name) in &places {
+            let line = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+            line.append(&gtk::Image::from_icon_name(match id {
+                None => "mail-inbox-symbolic",
+                Some(_) => "ff-project-parallel-symbolic",
+            }));
+            let l = gtk::Label::new(Some(name));
+            l.set_xalign(0.0);
+            l.set_hexpand(true);
+            l.set_ellipsize(gtk::pango::EllipsizeMode::End);
+            line.append(&l);
+            if Some(*id) == current {
+                line.append(&gtk::Image::from_icon_name("object-select-symbolic"));
+            }
+            list.append(&line);
+        }
+        match popover.child().and_downcast::<gtk::ScrolledWindow>() {
+            Some(holder) => holder.set_child(Some(&list)),
+            None => popover.set_child(Some(&list)),
+        }
+        let weak = Rc::downgrade(self);
+        let popover = popover.downgrade();
+        let pick = Rc::new(pick);
+        list.connect_row_activated(move |_, row| {
+            let Some(to) = places.get(row.index().max(0) as usize).map(|(id, _)| *id) else {
+                return;
+            };
+            if let Some(p) = popover.upgrade() {
+                p.popdown();
+            }
+            // After the picker has closed: the change rebuilds its row.
+            let (weak, pick) = (weak.clone(), pick.clone());
+            glib::idle_add_local_once(move || {
+                if let Some(me) = weak.upgrade() {
+                    pick(&me, to);
+                }
+            });
+        });
+    }
+
     fn move_selection(&self, by: i32) {
         let n = self.ui.list_store.n_items() as i32;
         if n == 0 {
             return;
         }
-        let cur = self.ui.selection.selected();
+        // From the last selected row down, or the first one up.
+        let cur = match (by > 0, self.picked_last()) {
+            (true, Some(last)) => last,
+            _ => self.selected_index(),
+        };
         let mut i = if cur == gtk::INVALID_LIST_POSITION {
             if by > 0 { -1 } else { n }
         } else {
@@ -922,7 +1307,7 @@ impl App {
                 break;
             }
         }
-        self.ui.selection.set_selected(i as u32);
+        self.select_only(i as u32);
         self.ui
             .list_view
             .scroll_to(i as u32, gtk::ListScrollFlags::FOCUS, None);
@@ -952,27 +1337,81 @@ impl App {
         if self.asking_choice.get() {
             return;
         }
-        self.inspector.flush(self);
+        if self.syncing.get() {
+            self.sync_again.set(true);
+            return;
+        }
         // A new day changes what is due and available.
         if self.model.borrow().today != chrono::Local::now().date_naive() {
             let _ = self.model.borrow_mut().reload();
             self.refresh();
         }
-        let result = {
-            let mut sync = self.sync.borrow_mut();
-            let mut model = self.model.borrow_mut();
-            sync.run(&mut model)
-        };
-        self.handle_sync_result(result);
+        // Dropbox sync starts once the keyring has handed the sign-in over.
+        if self.sync.borrow().waiting_for_sign_in() {
+            return;
+        }
+        self.sync_round(None);
     }
 
     fn connect_sync(self: &Rc<Self>, choice: ConnectChoice) {
-        let result = {
-            let mut sync = self.sync.borrow_mut();
-            let mut model = self.model.borrow_mut();
-            sync.connect(&mut model, choice)
+        self.sync_round(Some(choice));
+    }
+
+    /// One sync: with a folder, right here; with Dropbox, pull on a worker
+    /// thread, run the engine here on the local copy, then push on a worker.
+    fn sync_round(self: &Rc<Self>, choice: Option<ConnectChoice>) {
+        self.inspector.flush(self);
+        let run = |me: &Rc<Self>, choice: Option<ConnectChoice>| {
+            let mut sync = me.sync.borrow_mut();
+            let mut model = me.model.borrow_mut();
+            match choice {
+                Some(c) => sync.connect(&mut model, c),
+                None => sync.run(&mut model),
+            }
         };
-        self.handle_sync_result(result);
+        let Some(transfer) = self.sync.borrow().transfer() else {
+            let result = run(self, choice);
+            self.handle_sync_result(result);
+            return;
+        };
+        self.syncing.set(true);
+        self.update_sync_button();
+        let me = self.clone();
+        glib::spawn_future_local(async move {
+            let (t, pulled) = gio::spawn_blocking(move || transfer.pull())
+                .await
+                .expect("the pull does not panic");
+            me.sync.borrow_mut().take_back(t);
+            let mut result = match pulled {
+                Ok(_) => {
+                    me.inspector.flush(&me);
+                    run(&me, choice)
+                }
+                Err(e) => Err(e.into()),
+            };
+            let push = me.sync.borrow().transfer().filter(|t| t.has_pending());
+            if let (Ok(_), Some(t)) = (&result, push) {
+                let (t, pushed) = gio::spawn_blocking(move || t.push())
+                    .await
+                    .expect("the push does not panic");
+                me.sync.borrow_mut().take_back(t);
+                if let Err(e) = pushed {
+                    result = Err(e.into());
+                }
+            }
+            me.syncing.set(false);
+            me.handle_sync_result(result);
+            let closing = me.closing_hold.borrow().is_some();
+            if me.sync_again.take() {
+                if closing {
+                    // The window closed meanwhile: send its last changes now.
+                    me.sync_now();
+                    return;
+                }
+                me.schedule_sync(Duration::from_secs(1));
+            }
+            me.closing_hold.replace(None);
+        });
     }
 
     fn handle_sync_result(
@@ -1001,6 +1440,14 @@ impl App {
                 self.ui.banner.set_title(
                     "The sync folder has data from a newer FocusFlow. Update this app to keep syncing.",
                 );
+                self.ui.banner.set_revealed(true);
+            }
+            Err(e) if e.needs_sign_in() => {
+                self.last_sync_error
+                    .replace(Some("Dropbox needs you to sign in again".into()));
+                self.ui
+                    .banner
+                    .set_title("Dropbox needs you to sign in again (Preferences → Sync).");
                 self.ui.banner.set_revealed(true);
             }
             Err(e) => {
@@ -1042,15 +1489,29 @@ impl App {
         if self.asking_choice.replace(true) {
             return;
         }
+        let dropbox = self.sync.borrow().is_dropbox();
+        let (heading, use_cloud, backup_name) = if dropbox {
+            (
+                "Dropbox already has FocusFlow data",
+                "Use Dropbox Data",
+                "before-use-dropbox",
+            )
+        } else {
+            (
+                "This sync folder already has data",
+                "Use Sync Folder's Data",
+                "before-use-folder",
+            )
+        };
         let dialog = adw::AlertDialog::new(
-            Some("This sync folder already has data"),
+            Some(heading),
             Some(
                 "Merge combines it with the tasks on this computer. You can also keep only one side: \
                  the other side is kept as a backup.",
             ),
         );
         dialog.add_response("cancel", "Don't Sync");
-        dialog.add_response("cloud", "Use Folder's Data");
+        dialog.add_response("cloud", use_cloud);
         dialog.add_response("local", "Use This Computer's Data");
         dialog.add_response("merge", "Merge");
         dialog.set_response_appearance("merge", adw::ResponseAppearance::Suggested);
@@ -1070,7 +1531,7 @@ impl App {
                         return;
                     }
                     let stamp = chrono::Local::now().format("%Y%m%d-%H%M%S");
-                    let backup_path = dir.join(format!("before-use-folder-{stamp}.sqlite"));
+                    let backup_path = dir.join(format!("{backup_name}-{stamp}.sqlite"));
                     me.connect_sync(ConnectChoice::UseCloud { backup_path });
                 }
                 _ => {
@@ -1094,24 +1555,27 @@ impl App {
         let sync = self.sync.borrow();
         let b = &self.ui.sync_button;
         if !sync.is_on() {
-            b.set_tooltip_text(Some("Sync is off. Set a sync folder in Preferences."));
+            b.set_tooltip_text(Some(
+                "Sync is off. Connect Dropbox or set a sync folder in Preferences.",
+            ));
             b.remove_css_class("error");
             b.add_css_class("dim-label");
             return;
         }
         b.remove_css_class("dim-label");
+        if self.syncing.get() {
+            b.set_tooltip_text(Some("Syncing…"));
+            return;
+        }
         if let Some(e) = self.last_sync_error.borrow().as_ref() {
             b.add_css_class("error");
             b.set_tooltip_text(Some(&format!("Sync failed: {e}")));
         } else {
             b.remove_css_class("error");
             let when = chrono::Local::now().format("%H:%M");
-            let folder = sync
-                .folder()
-                .map(|p| p.display().to_string())
-                .unwrap_or_default();
+            let target = sync.describe(&self.model.borrow());
             b.set_tooltip_text(Some(&format!(
-                "Synced at {when} with {folder}. Sync now (Ctrl+R)"
+                "Synced at {when} with {target}. Sync now (Ctrl+R)"
             )));
         }
     }
@@ -1127,12 +1591,25 @@ impl App {
             .icon_name("mail-send-receive-symbolic")
             .build();
 
+        let cloud = adw::PreferencesGroup::builder()
+            .title("Dropbox")
+            .description(
+                "Sync with every device signed in to the same Dropbox. FocusFlow only sees \
+                 its own folder, Apps/DigitalkuFocusFlow.",
+            )
+            .build();
+        let dropbox_row = adw::ActionRow::builder().title("Dropbox").build();
+        let dropbox_button = gtk::Button::builder().valign(gtk::Align::Center).build();
+        dropbox_row.add_suffix(&dropbox_button);
+        cloud.add(&dropbox_row);
+        page.add(&cloud);
+
         let group = adw::PreferencesGroup::builder()
             .title("Sync folder")
             .description(
-                "Each device writes its own files into this folder and reads the others'. \
-                 Use a folder your sync client keeps up to date, for example \
-                 ~/Dropbox/Apps/DigitalkuFocusFlow.",
+                "Or sync through a folder another tool keeps up to date (Syncthing, \
+                 Nextcloud, a Dropbox client). Each device writes its own files there and \
+                 reads the others'.",
             )
             .build();
         let folder_row = adw::ActionRow::builder().title("Folder").build();
@@ -1190,15 +1667,31 @@ impl App {
             let folder_row = folder_row.clone();
             let stop_row = stop_row.clone();
             let devices = devices.clone();
+            let dropbox_row = dropbox_row.clone();
+            let dropbox_button = dropbox_button.clone();
             let shown: Rc<RefCell<Vec<adw::ActionRow>>> = Rc::default();
             move || {
                 let Some(me) = me.upgrade() else { return };
                 let sync = me.sync.borrow();
+                if sync.is_dropbox() {
+                    let who = sync
+                        .dropbox_account(&me.model.borrow())
+                        .unwrap_or_else(|| "Connected".into());
+                    dropbox_row.set_subtitle(&glib::markup_escape_text(&who));
+                    dropbox_button.set_label("Disconnect");
+                    dropbox_button.remove_css_class("suggested-action");
+                    dropbox_button.add_css_class("destructive-action");
+                } else {
+                    dropbox_row.set_subtitle("Not connected");
+                    dropbox_button.set_label("Connect…");
+                    dropbox_button.remove_css_class("destructive-action");
+                    dropbox_button.add_css_class("suggested-action");
+                }
                 let folder = sync.folder();
                 folder_row.set_subtitle(&glib::markup_escape_text(
                     &folder
                         .as_ref()
-                        .map_or_else(|| "Not syncing".to_string(), |p| p.display().to_string()),
+                        .map_or_else(|| "Not used".to_string(), |p| p.display().to_string()),
                 ));
                 stop_row.set_visible(folder.is_some());
                 for row in shown.borrow_mut().drain(..) {
@@ -1236,6 +1729,19 @@ impl App {
         };
         let fill = Rc::new(fill);
         fill();
+
+        {
+            let me = self.clone();
+            let fill = fill.clone();
+            dropbox_button.connect_clicked(move |_| {
+                let after: Rc<dyn Fn()> = fill.clone();
+                if me.sync.borrow().is_dropbox() {
+                    me.disconnect_dropbox(after);
+                } else {
+                    me.connect_dropbox(after);
+                }
+            });
+        }
 
         {
             let me = self.clone();
@@ -1294,7 +1800,7 @@ impl App {
     fn show_about(&self) {
         let about = adw::AboutDialog::builder()
             .application_name("FocusFlow")
-            .application_icon("x-office-calendar-symbolic")
+            .application_icon(crate::APP_ID)
             .version(env!("CARGO_PKG_VERSION"))
             .developer_name("Digitalku")
             .comments("A local-first task manager")
@@ -1304,14 +1810,28 @@ impl App {
 
     fn show_shortcuts(&self) {
         let rows = [
-            ("n", "New task"),
+            ("n", "New task under the selected one"),
             ("/", "Search"),
             ("j / k", "Next / previous item"),
             ("x or Space", "Complete or mark incomplete"),
             ("f", "Flag or unflag"),
             ("w", "Waiting or not"),
             ("t", "Add a tag"),
+            ("Shift+N", "New subtask in the selected task"),
+            (
+                "Tab / Shift+Tab in a new task",
+                "Make it a subtask / move it out",
+            ),
+            ("Tab / Shift+Tab", "Indent / outdent the selected action"),
+            ("i", "Show or hide the inspector"),
+            (
+                "Ctrl+Shift+F",
+                "Focus on the selected project or folder, or unfocus",
+            ),
             ("Delete", "Delete (kept 30 days in Recently deleted)"),
+            ("Ctrl+click / Shift+click", "Select several tasks"),
+            ("Shift+↑ / Shift+↓", "Select more tasks"),
+            ("Ctrl+A", "Select all the tasks shown"),
             ("Escape", "Close search, clear the selection"),
             ("Ctrl+1 … Ctrl+9", "Go to a perspective"),
             ("#name in a new task", "Put an existing tag on it"),
@@ -1343,6 +1863,12 @@ impl App {
     // -----------------------------------------------------------------------
     // Keyboard
 
+    /// Whether a text field has the focus: keys there are typing.
+    fn typing(&self) -> bool {
+        gtk::prelude::GtkWindowExt::focus(&self.ui.window)
+            .is_some_and(|w| w.is::<gtk::Editable>() || w.is::<gtk::TextView>())
+    }
+
     fn key_pressed(self: &Rc<Self>, key: gdk::Key, state: gdk::ModifierType) -> glib::Propagation {
         let ctrl = state.contains(gdk::ModifierType::CONTROL_MASK);
         // Keys typed into a dialog belong to the dialog.
@@ -1361,21 +1887,21 @@ impl App {
         if state.intersects(gdk::ModifierType::ALT_MASK | gdk::ModifierType::SUPER_MASK) {
             return glib::Propagation::Proceed;
         }
-        // Typing in a text field is not a command.
-        let typing = gtk::prelude::GtkWindowExt::focus(&self.ui.window)
-            .is_some_and(|w| w.is::<gtk::Editable>() || w.is::<gtk::TextView>());
+        let typing = self.typing();
         if key == gdk::Key::Escape {
             if self.ui.search_bar.is_search_mode() {
                 self.ui.search_bar.set_search_mode(false);
                 return glib::Propagation::Stop;
             }
             if typing {
+                if self.typing_in_draft() {
+                    self.end_draft();
+                }
                 self.ui.list_view.grab_focus();
                 return glib::Propagation::Stop;
             }
             self.inspector.load(self, None);
-            self.ui.selection.set_selected(gtk::INVALID_LIST_POSITION);
-            self.ui.split.set_show_sidebar(false);
+            self.select_none();
             return glib::Propagation::Stop;
         }
         if typing {
@@ -1383,9 +1909,8 @@ impl App {
         }
         let task = self.selected_task();
         match key {
-            gdk::Key::n => {
-                self.ui.quick_add.grab_focus();
-            }
+            gdk::Key::n => self.start_draft(false),
+            gdk::Key::N => self.start_draft(true),
             gdk::Key::slash => {
                 self.ui.search_bar.set_search_mode(true);
                 self.ui.search_entry.grab_focus();
@@ -1393,21 +1918,21 @@ impl App {
             gdk::Key::j => self.move_selection(1),
             gdk::Key::k => self.move_selection(-1),
             gdk::Key::x | gdk::Key::space => {
-                if let Some(id) = task {
+                if self.picking_several() {
+                    self.toggle_status_of_several(BulkStatus::Completed);
+                } else if let Some(id) = task {
                     self.toggle_complete(id);
                 }
             }
-            gdk::Key::f => {
-                if let Some(id) = task {
-                    let on = self.model.borrow().snap.task(id).is_some_and(|t| t.flagged);
-                    self.edit_task(id, move |t| t.flagged = !on);
-                }
+            gdk::Key::f => self.toggle_flag(),
+            gdk::Key::w => self.toggle_waiting(),
+            gdk::Key::Menu => self.show_menu_for_selection(),
+            gdk::Key::F10 if state.contains(gdk::ModifierType::SHIFT_MASK) => {
+                self.show_menu_for_selection();
             }
-            gdk::Key::w => {
-                if let Some(id) = task {
-                    let on = self.model.borrow().snap.task(id).is_some_and(|t| t.waiting);
-                    self.act(|m| m.set_waiting(id, !on));
-                }
+            gdk::Key::i => {
+                let shown = self.ui.split.shows_sidebar();
+                self.ui.split.set_show_sidebar(!shown);
             }
             gdk::Key::t => {
                 if task.is_some() {
@@ -1416,9 +1941,9 @@ impl App {
                 }
             }
             gdk::Key::Delete | gdk::Key::KP_Delete => {
-                if let Some(id) = task {
-                    self.move_selection(1);
-                    self.delete_task(id);
+                let ids = self.selected_tasks();
+                if !ids.is_empty() {
+                    self.delete_tasks(ids);
                 }
             }
             _ => return glib::Propagation::Proceed,
@@ -1430,25 +1955,67 @@ impl App {
 // ---------------------------------------------------------------------------
 // Building
 
+/// The + button's menu: new tasks everywhere; projects and folders only in
+/// Projects, tags only in Tags. Each item shows its key.
+fn fill_add_menu(menu: &gio::Menu, nav: Nav) {
+    menu.remove_all();
+    let mut items = vec![
+        ("New _Task", "win.new-task", Some("n")),
+        ("New _Subtask", "win.new-subtask", Some("<Shift>n")),
+    ];
+    match nav {
+        Nav::Perspective(Perspective::Projects) => {
+            items.push(("New _Project", "win.new-project", Some("<Control><Shift>n")));
+            items.push(("New _Folder", "win.new-folder", None));
+        }
+        Nav::Perspective(Perspective::Tags) => items.push(("New Ta_g", "win.new-tag", None)),
+        _ => {}
+    }
+    for (label, action, accel) in items {
+        let item = gio::MenuItem::new(Some(label), Some(action));
+        if let Some(accel) = accel {
+            item.set_attribute_value("accel", Some(&accel.to_variant()));
+        }
+        menu.append_item(&item);
+    }
+}
+
 fn build_ui(app: &adw::Application) -> Ui {
-    // Sidebar: the perspectives.
+    // Sidebar: the perspectives, as a rail of icons with their names
+    // under them, as in OmniFocus.
     let nav_list = gtk::ListBox::new();
     nav_list.add_css_class("navigation-sidebar");
+    nav_list.add_css_class("ff-rail");
     let mut nav_counts = Vec::new();
-    for (i, (_, label, icon)) in NAV.iter().enumerate() {
-        let line = gtk::Box::new(gtk::Orientation::Horizontal, 12);
-        line.append(&gtk::Image::from_icon_name(icon));
-        let l = gtk::Label::new(Some(label));
-        l.set_xalign(0.0);
-        l.set_hexpand(true);
-        line.append(&l);
+    for (i, (_, title, icon, short, color)) in NAV.iter().enumerate() {
+        let image = gtk::Image::from_icon_name(icon);
+        image.set_pixel_size(24);
+        image.add_css_class(&format!("ff-rail-{color}"));
+        // The count sits on the icon's top right corner.
         let count = gtk::Label::new(None);
-        count.add_css_class("dim-label");
+        count.add_css_class("ff-rail-badge");
         count.add_css_class("numeric");
+        count.set_halign(gtk::Align::End);
+        count.set_valign(gtk::Align::Start);
         count.set_visible(false);
-        line.append(&count);
-        nav_counts.push(count);
-        let row = gtk::ListBoxRow::builder().child(&line).build();
+        nav_counts.push(count.clone());
+        let icon_box = gtk::Overlay::builder()
+            .child(&image)
+            .width_request(52)
+            .height_request(30)
+            .halign(gtk::Align::Center)
+            .build();
+        icon_box.add_overlay(&count);
+        let l = gtk::Label::new(Some(short));
+        l.add_css_class("caption");
+        l.set_ellipsize(gtk::pango::EllipsizeMode::End);
+        let line = gtk::Box::new(gtk::Orientation::Vertical, 2);
+        line.append(&icon_box);
+        line.append(&l);
+        let row = gtk::ListBoxRow::builder()
+            .child(&line)
+            .tooltip_text(format!("{title} (Ctrl+{})", i + 1))
+            .build();
         if i == NAV.len() - 1 {
             // Recently deleted sits apart.
             row.set_margin_top(12);
@@ -1457,16 +2024,30 @@ fn build_ui(app: &adw::Application) -> Ui {
     }
     let sidebar_header = adw::HeaderBar::new();
     let menu = gio::Menu::new();
-    menu.append(Some("_Preferences"), Some("app.preferences"));
-    menu.append(Some("_Keyboard Shortcuts"), Some("app.shortcuts"));
-    menu.append(Some("_About FocusFlow"), Some("app.about"));
+    let data = gio::Menu::new();
+    data.append(Some("_Back Up…"), Some("app.back-up"));
+    let restore = gio::Menu::new();
+    restore.append(Some("From a FocusFlow _Backup…"), Some("app.restore"));
+    // Temporary: see window/laravel.rs.
+    restore.append(
+        Some("From FocusFlow _Laravel…"),
+        Some("app.restore-laravel"),
+    );
+    data.append_submenu(Some("_Restore"), &restore);
+    menu.append_section(None, &data);
+    let general = gio::Menu::new();
+    general.append(Some("_Preferences"), Some("app.preferences"));
+    general.append(Some("_Keyboard Shortcuts"), Some("app.shortcuts"));
+    general.append(Some("_About FocusFlow"), Some("app.about"));
+    menu.append_section(None, &general);
     let menu_button = gtk::MenuButton::builder()
         .icon_name("open-menu-symbolic")
         .menu_model(&menu)
         .tooltip_text("Main menu")
         .primary(true)
         .build();
-    sidebar_header.pack_end(&menu_button);
+    // No room for a title in the rail: the menu takes its place.
+    sidebar_header.set_title_widget(Some(&menu_button));
     let sidebar_view = adw::ToolbarView::new();
     sidebar_view.add_top_bar(&sidebar_header);
     sidebar_view.set_content(Some(
@@ -1476,16 +2057,13 @@ fn build_ui(app: &adw::Application) -> Ui {
             .build(),
     ));
 
-    // Content: header, search, quick add, list.
+    // Content: header, search, list.
     let title = adw::WindowTitle::new("Inbox", "");
     let header = adw::HeaderBar::new();
     header.set_title_widget(Some(&title));
 
     let add_menu = gio::Menu::new();
-    add_menu.append(Some("New _Task"), Some("win.new-task"));
-    add_menu.append(Some("New _Project"), Some("win.new-project"));
-    add_menu.append(Some("New _Folder"), Some("win.new-folder"));
-    add_menu.append(Some("New Ta_g"), Some("win.new-tag"));
+    fill_add_menu(&add_menu, Nav::Perspective(Perspective::Inbox));
     let add_button = adw::SplitButton::builder()
         .icon_name("list-add-symbolic")
         .menu_model(&add_menu)
@@ -1494,13 +2072,53 @@ fn build_ui(app: &adw::Application) -> Ui {
         .build();
     header.pack_start(&add_button);
 
-    let show_deferred = gtk::CheckButton::with_label("Show deferred");
-    let show_completed = gtk::CheckButton::with_label("Show completed and dropped");
-    let show_waiting = gtk::CheckButton::with_label("Show waiting");
-    let toggles_box = gtk::Box::new(gtk::Orientation::Vertical, 4);
-    toggles_box.append(&show_deferred);
-    toggles_box.append(&show_completed);
-    toggles_box.append(&show_waiting);
+    // View options: what to show of each kind of hidden task.
+    let option = |title: &str, choices: [(&str, &str); 3]| {
+        let group = adw::ToggleGroup::builder().homogeneous(true).build();
+        for (label, tip) in choices {
+            group.add(adw::Toggle::builder().label(label).tooltip(tip).build());
+        }
+        let heading = gtk::Label::new(Some(title));
+        heading.add_css_class("heading");
+        heading.set_xalign(0.0);
+        let row = gtk::Box::new(gtk::Orientation::Vertical, 6);
+        row.append(&heading);
+        row.append(&group);
+        (row, group)
+    };
+    let (completed_row, show_completed) = option(
+        "Completed and dropped",
+        [
+            ("Hide", "Hide completed and dropped tasks"),
+            ("Recent", "Done in the last 7 days"),
+            ("All", "Every completed and dropped task"),
+        ],
+    );
+    let (deferred_row, show_deferred) = option(
+        "Deferred",
+        [
+            ("Hide", "Hide tasks that start later"),
+            ("Soon", "Starting in the next 7 days"),
+            ("All", "Every deferred task"),
+        ],
+    );
+    let (waiting_row, show_waiting) = option(
+        "Waiting",
+        [
+            ("Hide", "Hide tasks waiting for someone else"),
+            ("Show", "Show them with the rest"),
+            ("Only", "Only waiting tasks"),
+        ],
+    );
+    let toggles_box = gtk::Box::new(gtk::Orientation::Vertical, 14);
+    toggles_box.set_margin_top(6);
+    toggles_box.set_margin_bottom(6);
+    toggles_box.set_margin_start(6);
+    toggles_box.set_margin_end(6);
+    toggles_box.set_width_request(260);
+    toggles_box.append(&completed_row);
+    toggles_box.append(&deferred_row);
+    toggles_box.append(&waiting_row);
     let toggles_button = gtk::MenuButton::builder()
         .icon_name("view-reveal-symbolic")
         .popover(&gtk::Popover::builder().child(&toggles_box).build())
@@ -1548,7 +2166,7 @@ fn build_ui(app: &adw::Application) -> Ui {
         .build();
     let inspector_button = gtk::ToggleButton::builder()
         .icon_name("sidebar-show-right-symbolic")
-        .tooltip_text("Inspector")
+        .tooltip_text("Show or hide the inspector (i)")
         .build();
     header.pack_end(&inspector_button);
     header.pack_end(&sync_button);
@@ -1576,23 +2194,10 @@ fn build_ui(app: &adw::Application) -> Ui {
         .build();
 
     let banner = adw::Banner::new("");
-
-    let quick_add = gtk::Entry::builder()
-        .placeholder_text("New task — press n, type, Enter")
-        .primary_icon_name("list-add-symbolic")
-        .margin_top(8)
-        .margin_bottom(4)
-        .margin_start(12)
-        .margin_end(12)
-        .build();
+    let focus_banner = adw::Banner::builder().button_label("Unfocus").build();
 
     let list_store = gio::ListStore::new::<glib::BoxedAnyObject>();
-    let selection = gtk::SingleSelection::builder()
-        .model(&list_store)
-        .autoselect(false)
-        .can_unselect(true)
-        .build();
-    selection.set_selected(gtk::INVALID_LIST_POSITION);
+    let selection = gtk::MultiSelection::new(Some(list_store.clone()));
     let list_view = gtk::ListView::builder()
         .model(&selection)
         .single_click_activate(false)
@@ -1608,17 +2213,73 @@ fn build_ui(app: &adw::Application) -> Ui {
         .vexpand(true)
         .build();
     empty.add_css_class("compact");
+    let drop_line = gtk::Box::builder()
+        .valign(gtk::Align::Start)
+        .halign(gtk::Align::Fill)
+        .margin_end(12)
+        .visible(false)
+        .can_target(false)
+        .build();
+    drop_line.add_css_class("ff-drop-line");
+    let drop_overlay = gtk::Overlay::builder().child(&list_scroll).build();
+    drop_overlay.add_overlay(&drop_line);
     let list_stack = gtk::Stack::new();
-    list_stack.add_named(&list_scroll, Some("list"));
+    list_stack.add_named(&drop_overlay, Some("list"));
     list_stack.add_named(&empty, Some("empty"));
 
     let list_box = gtk::Box::new(gtk::Orientation::Vertical, 0);
     list_box.append(&search_bar);
-    list_box.append(&quick_add);
     list_box.append(&list_stack);
+    list_box.set_hexpand(true);
+
+    // Beside the list in Projects: the folders and projects.
+    let project_list = gtk::ListBox::new();
+    project_list.add_css_class("navigation-sidebar");
+    let project_scroll = gtk::ScrolledWindow::builder()
+        .child(&project_list)
+        .hscrollbar_policy(gtk::PolicyType::Never)
+        .vexpand(true)
+        .build();
+    // At its foot, as in OmniFocus: New Project, and New Folder.
+    let new_project_button = gtk::Button::builder()
+        .child(
+            &adw::ButtonContent::builder()
+                .icon_name("list-add-symbolic")
+                .label("New Project")
+                .build(),
+        )
+        .action_name("win.new-project")
+        .tooltip_text("New project (Shift+Ctrl+N)")
+        .hexpand(true)
+        .build();
+    new_project_button.add_css_class("flat");
+    let new_folder_button = gtk::Button::builder()
+        .icon_name("folder-new-symbolic")
+        .action_name("win.new-folder")
+        .tooltip_text("New folder")
+        .build();
+    new_folder_button.add_css_class("flat");
+    let project_foot = gtk::Box::new(gtk::Orientation::Horizontal, 4);
+    project_foot.add_css_class("ff-project-foot");
+    project_foot.append(&new_project_button);
+    project_foot.append(&new_folder_button);
+    let project_inner = gtk::Box::new(gtk::Orientation::Vertical, 0);
+    project_inner.set_width_request(230);
+    // New Project fills the foot, but the column keeps its width: a child
+    // that expands would otherwise make the column expand too.
+    project_inner.set_hexpand(false);
+    project_inner.append(&project_scroll);
+    project_inner.append(&project_foot);
+    let project_pane = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+    project_pane.add_css_class("ff-project-column");
+    project_pane.append(&project_inner);
+    project_pane.set_visible(false);
+    let content_row = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+    content_row.append(&project_pane);
+    content_row.append(&list_box);
 
     let split = adw::OverlaySplitView::builder()
-        .content(&list_box)
+        .content(&content_row)
         .sidebar_position(gtk::PackType::End)
         .show_sidebar(false)
         .min_sidebar_width(320.0)
@@ -1633,12 +2294,15 @@ fn build_ui(app: &adw::Application) -> Ui {
     let content_view = adw::ToolbarView::new();
     content_view.add_top_bar(&header);
     content_view.add_top_bar(&banner);
+    content_view.add_top_bar(&focus_banner);
     content_view.set_content(Some(&split));
 
     let nav_split = adw::NavigationSplitView::builder()
         .sidebar(&adw::NavigationPage::new(&sidebar_view, "FocusFlow"))
         .content(&adw::NavigationPage::new(&content_view, "Tasks"))
-        .min_sidebar_width(200.0)
+        .min_sidebar_width(84.0)
+        .max_sidebar_width(92.0)
+        .sidebar_width_fraction(0.0)
         .build();
 
     let toasts = adw::ToastOverlay::new();
@@ -1667,6 +2331,7 @@ fn build_ui(app: &adw::Application) -> Ui {
     ));
     phone.add_setter(&split, "collapsed", Some(&true.to_value()));
     phone.add_setter(&nav_split, "collapsed", Some(&true.to_value()));
+    phone.add_setter(&project_inner, "visible", Some(&false.to_value()));
     window.add_breakpoint(phone);
 
     Ui {
@@ -1674,14 +2339,20 @@ fn build_ui(app: &adw::Application) -> Ui {
         toasts,
         nav_list,
         nav_counts,
+        add_menu,
+        project_pane,
+        project_list,
         title,
         split,
         list_store,
         selection,
+        open_gate: rows::OpenGate::default(),
         list_view,
+        list_scroll,
+        drop_overlay,
+        drop_line,
         list_stack,
         empty,
-        quick_add,
         search_bar,
         search_entry,
         show_deferred,
@@ -1694,6 +2365,7 @@ fn build_ui(app: &adw::Application) -> Ui {
         filter_clear,
         sync_button,
         banner,
+        focus_banner,
     }
 }
 
@@ -1713,6 +2385,8 @@ fn connect(app: &Rc<App>) {
                 glib::idle_add_local_once(move || me.row_action(a));
             }
         });
+        let weak = Rc::downgrade(app);
+        let gate = ui.open_gate.clone();
         factory.connect_bind(move |_, item| {
             let Some(item) = item.downcast_ref::<gtk::ListItem>() else {
                 return;
@@ -1721,9 +2395,22 @@ fn connect(app: &Rc<App>) {
                 return;
             };
             let row = obj.borrow::<RowData>();
-            item.set_selectable(!matches!(*row, RowData::Header(_)));
+            item.set_selectable(!matches!(*row, RowData::Header(_) | RowData::Draft { .. }));
             item.set_activatable(false);
-            item.set_child(Some(&rows::make_widget(&row, act.clone())));
+            let widget = rows::make_widget(&row, act.clone(), item, &gate);
+            // In a box as wide as the list: the row's indent is its margin,
+            // and a drop is also caught over the indent, where the pointer
+            // goes to take a row out of a group.
+            widget.set_hexpand(true);
+            let holder = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+            holder.append(&widget);
+            if let Some(me) = weak.upgrade() {
+                if matches!(*row, RowData::Draft { .. }) {
+                    me.attach_draft(&widget);
+                }
+                rowctl::attach(&me, holder.upcast_ref(), item, &row);
+            }
+            item.set_child(Some(&holder));
         });
         factory.connect_unbind(|_, item| {
             if let Some(item) = item.downcast_ref::<gtk::ListItem>() {
@@ -1733,8 +2420,25 @@ fn connect(app: &Rc<App>) {
     }
     ui.list_view.set_factory(Some(&factory));
     {
+        // Near the top or bottom of the list while dragging: scroll.
+        let motion = gtk::DropControllerMotion::new();
         let weak = Rc::downgrade(app);
-        ui.selection.connect_selected_notify(move |_| {
+        motion.connect_motion(move |_, _, y| {
+            if let Some(me) = weak.upgrade() {
+                me.scroll_while_dragging(y);
+            }
+        });
+        let weak = Rc::downgrade(app);
+        motion.connect_leave(move |_| {
+            if let Some(me) = weak.upgrade() {
+                me.end_drop_marks();
+            }
+        });
+        ui.drop_overlay.add_controller(motion);
+    }
+    {
+        let weak = Rc::downgrade(app);
+        ui.selection.connect_selection_changed(move |_, _, _| {
             if let Some(me) = weak.upgrade() {
                 me.selection_changed();
             }
@@ -1751,10 +2455,27 @@ fn connect(app: &Rc<App>) {
         });
     }
 
+    // The Projects column
+    {
+        let weak = Rc::downgrade(app);
+        ui.project_list.connect_row_selected(move |_, row| {
+            if let (Some(me), Some(row)) = (weak.upgrade(), row) {
+                me.project_row_selected(row.index());
+            }
+        });
+        let weak = Rc::downgrade(app);
+        ui.project_list.connect_row_activated(move |_, _| {
+            if let Some(me) = weak.upgrade() {
+                me.project_row_activated();
+            }
+        });
+        rowctl::attach_column(app);
+    }
+
     // Toggles
     for b in [&ui.show_deferred, &ui.show_completed, &ui.show_waiting] {
         let weak = Rc::downgrade(app);
-        b.connect_toggled(move |_| {
+        b.connect_active_notify(move |_| {
             if let Some(me) = weak.upgrade() {
                 me.toggles_changed();
             }
@@ -1806,27 +2527,31 @@ fn connect(app: &Rc<App>) {
             });
     }
 
-    // Quick add
-    {
-        let weak = Rc::downgrade(app);
-        ui.quick_add.connect_activate(move |_| {
-            if let Some(me) = weak.upgrade() {
-                me.add_from_quick_entry();
-            }
-        });
-    }
-
     // Window actions
-    let actions: [(&str, AppAction); 5] = [
-        (
-            "new-task",
-            Box::new(|me| {
-                me.ui.quick_add.grab_focus_without_selecting();
-            }),
-        ),
+    let actions: [(&str, AppAction); 15] = [
+        ("new-task", Box::new(|me| me.start_draft(false))),
         ("new-project", Box::new(|me| me.new_project())),
         ("new-folder", Box::new(|me| me.new_folder())),
         ("new-tag", Box::new(|me| me.new_tag())),
+        ("focus", Box::new(|me| me.toggle_focus())),
+        ("new-subtask", Box::new(|me| me.start_draft(true))),
+        ("indent", Box::new(|me| me.shift_selected(true))),
+        ("outdent", Box::new(|me| me.shift_selected(false))),
+        (
+            "complete",
+            Box::new(|me| {
+                if me.picking_several() {
+                    me.toggle_status_of_several(BulkStatus::Completed);
+                } else if let Some(id) = me.selected_task() {
+                    me.toggle_complete(id);
+                }
+            }),
+        ),
+        ("flag", Box::new(|me| me.toggle_flag())),
+        ("waiting", Box::new(|me| me.toggle_waiting())),
+        ("drop", Box::new(|me| me.toggle_drop())),
+        ("delete", Box::new(|me| me.delete_selected())),
+        ("context-menu", Box::new(|me| me.show_menu_for_selection())),
         (
             "sync",
             Box::new(|me| {
@@ -1849,7 +2574,10 @@ fn connect(app: &Rc<App>) {
         ui.window.add_action(&action);
     }
     let gapp = ui.window.application().expect("window has an application");
-    let app_actions: [(&str, AppAction); 3] = [
+    let app_actions: [(&str, AppAction); 6] = [
+        ("back-up", Box::new(|me| me.back_up())),
+        ("restore", Box::new(|me| me.restore_backup())),
+        ("restore-laravel", Box::new(|me| me.restore_laravel())), // temporary
         ("preferences", Box::new(|me| me.show_preferences())),
         ("shortcuts", Box::new(|me| me.show_shortcuts())),
         ("about", Box::new(|me| me.show_about())),
@@ -1868,6 +2596,94 @@ fn connect(app: &Rc<App>) {
     gapp.set_accels_for_action("app.shortcuts", &["<Control>question"]);
     gapp.set_accels_for_action("win.sync", &["<Control>r"]);
     gapp.set_accels_for_action("win.new-project", &["<Control><Shift>n"]);
+    gapp.set_accels_for_action("win.focus", &["<Control><Shift>f"]);
+    gapp.set_accels_for_action("win.indent", &["<Control>bracketright"]);
+    gapp.set_accels_for_action("win.outdent", &["<Control>bracketleft"]);
+    {
+        let weak = Rc::downgrade(app);
+        ui.focus_banner.connect_button_clicked(move |_| {
+            if let Some(me) = weak.upgrade() {
+                me.set_focus(None);
+            }
+        });
+    }
+
+    // The inspector stays as the user leaves it. A narrow window hides it
+    // by itself; that is not the user's choice, so it is not saved.
+    {
+        let weak = Rc::downgrade(app);
+        ui.split.connect_show_sidebar_notify(move |split| {
+            if let Some(me) = weak.upgrade()
+                && !split.is_collapsed()
+            {
+                let shown = split.shows_sidebar();
+                me.save_view_state(|s| viewstate::save_inspector(s, shown));
+            }
+        });
+    }
+
+    // Tab and Shift+Tab in the list indent and outdent, before GTK moves
+    // the focus with them.
+    {
+        let tab = gtk::EventControllerKey::new();
+        tab.set_propagation_phase(gtk::PropagationPhase::Capture);
+        let weak = Rc::downgrade(app);
+        tab.connect_key_pressed(move |_, key, _, state| {
+            let Some(me) = weak.upgrade() else {
+                return glib::Propagation::Proceed;
+            };
+            let plain = !state.intersects(
+                gdk::ModifierType::CONTROL_MASK
+                    | gdk::ModifierType::ALT_MASK
+                    | gdk::ModifierType::SUPER_MASK,
+            );
+            if !plain || !matches!(key, gdk::Key::Tab | gdk::Key::ISO_Left_Tab) {
+                return glib::Propagation::Proceed;
+            }
+            // Shift+Tab comes as ISO_Left_Tab, or as Tab with Shift held.
+            let indent = key == gdk::Key::Tab && !state.contains(gdk::ModifierType::SHIFT_MASK);
+            if me.typing_in_draft() {
+                me.shift_draft(indent);
+                glib::Propagation::Stop
+            } else if me.selected_task().is_some() {
+                me.shift_selected(indent);
+                glib::Propagation::Stop
+            } else {
+                glib::Propagation::Proceed
+            }
+        });
+        ui.list_view.add_controller(tab);
+    }
+
+    // Ctrl+A selects the tasks in the list wherever the focus is (the
+    // sidebar would take it for itself), except in a text field or dialog.
+    {
+        let all = gtk::EventControllerKey::new();
+        all.set_propagation_phase(gtk::PropagationPhase::Capture);
+        let weak = Rc::downgrade(app);
+        all.connect_key_pressed(move |_, key, _, state| {
+            let Some(me) = weak.upgrade() else {
+                return glib::Propagation::Proceed;
+            };
+            let ctrl_only = state
+                & (gdk::ModifierType::CONTROL_MASK
+                    | gdk::ModifierType::SHIFT_MASK
+                    | gdk::ModifierType::ALT_MASK
+                    | gdk::ModifierType::SUPER_MASK)
+                == gdk::ModifierType::CONTROL_MASK;
+            if ctrl_only
+                && key == gdk::Key::a
+                && me.ui.window.visible_dialog().is_none()
+                && !me.typing()
+            {
+                me.select_all();
+                glib::Propagation::Stop
+            } else {
+                glib::Propagation::Proceed
+            }
+        });
+        ui.window.add_controller(all);
+    }
 
     // Keys
     let keys = gtk::EventControllerKey::new();
@@ -1906,7 +2722,14 @@ fn connect(app: &Rc<App>) {
             if let Some(me) = weak.upgrade() {
                 me.inspector.flush(&me);
                 if me.sync.borrow().is_on() {
+                    // A Dropbox sync finishes on worker threads: keep the
+                    // app running until it is done.
+                    let hold = me.ui.window.application().map(|a| a.hold());
+                    me.closing_hold.replace(hold);
                     me.sync_now();
+                    if !me.syncing.get() {
+                        me.closing_hold.replace(None);
+                    }
                 }
             }
             glib::Propagation::Proceed

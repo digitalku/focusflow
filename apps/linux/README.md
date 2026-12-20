@@ -15,7 +15,8 @@ Data lives in `~/.local/share/focusflow/`:
 
 - `focusflow.sqlite`: the database;
 - `device-id`: this device's id. It sits outside the database, so a copied database does not bring another device's id along (sync-design §8);
-- `backups/`: the database saved before "Use Folder's Data".
+- `backups/`: the database saved before "Use Dropbox Data" or "Use Sync Folder's Data", and copies saved before a restore;
+- `dropbox/`: with Dropbox sync, a copy of the app's Dropbox folder (`files/`) and what is still to send (`state.json`). The Dropbox sign-in itself is in the keyring (GNOME Keyring; the Secret portal under Flatpak), never in this folder.
 
 `FOCUSFLOW_DATA_DIR=/some/dir` uses another folder and runs as a separate
 instance. Two instances with two data folders and one sync folder act as two
@@ -25,24 +26,40 @@ devices:
 FOCUSFLOW_DATA_DIR=/tmp/ff-a cargo run -p focusflow-gtk
 ```
 
+### Release
+
+Released as a Flatpak, `com.digitalku.focusflow`, on the Digitalku remote (`https://flatpak.digitalku.com`), through `~/Projects/software/Linux/digitalku-flatpak` and its `RELEASING.md`. The packaging is in `packaging/flatpak/` at the top of this repository:
+
+- `build-local.sh` builds the working tree and installs it for the user from the remote `focusflow-local`;
+- `build-release.sh` builds a tagged release (`v<version>`, the version in the top `Cargo.toml`) into `scratch/flatpak/repo`, for `publish.sh`.
+
+Under Flatpak the data folder is `~/.var/app/com.digitalku.focusflow/data/focusflow`, not `~/.local/share/focusflow`, and the Dropbox sign-in goes to the keyring through the Secret portal. The app icon (`data/icons/com.digitalku.focusflow.svg`, from `FocusFlow-icons/`) is also built into the binary, so the window and About show it under `cargo run`.
+
 ## Layout
 
 | File | What it does |
 |---|---|
 | `model.rs` | The data and every edit, without GTK (tested). |
-| `sync.rs` | The sync folder setting and one sync cycle, without GTK (tested). |
+| `sync.rs` | The sync target (a folder, or Dropbox through a local copy) and one sync cycle, without GTK (tested). |
+| `secret.rs` | The Dropbox sign-in in the keyring. |
+| `window/dropbox.rs` | Connect and Disconnect Dropbox in Preferences. |
+| `window/backup.rs`, `window/laravel.rs` | Back Up and Restore; the temporary Laravel restore. |
 | `rows.rs` | What a list row shows, and the row widget. |
 | `tagfield.rs` | Tag chips and picker, used for a task's tags and a project's default tags. |
+| `viewstate.rs` | Focus, the quick filter, the view options and whether the inspector is shown, kept as device settings (tested). |
+| `window/rowctl.rs` | A row's context menu and drag and drop (the drop rule is tested). |
+| `window/projcol.rs` | The folder and project column beside the Projects list. |
+| `window/draft.rs` | The new-task row in the list: where it shows and where the task goes. |
 | `inspector.rs` | The editing pane. Toggles and pickers save at once; text saves 0.5 s after typing stops. |
 | `window.rs` | The window, the quick filter, the keyboard shortcuts and when to sync. |
 | `data/` | Icons the app brings itself (tag, filter), compiled into the binary by `build.rs`. |
 
 ## Tags
 
-- **Tags perspective** (Ctrl+3): the tag tree, each tag followed by its actions. Select a tag to rename it, nest it, set it On hold or Dropped, give it a color, or delete it.
+- **Tags perspective** (Ctrl+4): the tag tree, each tag followed by its actions. Select a tag to rename it, nest it, set it On hold or Dropped, give it a color, or delete it.
 - **On a task**: the Tags group in the inspector. Press `t` to open the picker; Enter takes the first match, or creates the tag when no tag has that name.
-- **Quick entry**: `#name` puts an existing tag on the new task. Case, spaces, `-` and `_` do not matter, so `#deep-work` finds "Deep work". Other `#words` stay in the title. A task added while a tag is selected in Tags gets that tag.
-- **Quick filter** (funnel button): tags (any of, child tags included) and energy. It narrows every perspective and stays set when you switch, until cleared. It lives only while the app runs.
+- **New tasks**: `#name` typed in the new-task row puts an existing tag on the task. Case, spaces, `-` and `_` do not matter, so `#deep-work` finds "Deep work". Other `#words` stay in the title. A task added while a tag is selected in Tags gets that tag.
+- **Quick filter** (funnel button): tags (any of, child tags included) and energy. It narrows every perspective and stays set when you switch, until cleared. It is kept after a restart, on this computer only.
 - **Default tags** (inspector of a project): new actions in the project, or inside any of its actions, start with these tags, after the ones typed or given by the view. Only new actions get them; moving an action into the project leaves its tags alone. Dropped and deleted tags are skipped.
 - **Deleting a tag** asks first. The tag comes off its tasks and the tasks stay. Tags inside it move up one level.
 
@@ -54,17 +71,56 @@ Sync runs in these cases:
 - when the window comes back to the front;
 - on close.
 
-It runs on the main thread. That is fine for a local folder.
+With a folder, it runs on the main thread. With Dropbox, the slow parts run on
+worker threads: fetching what changed into the local copy, then sending what
+this device wrote. The sync itself runs on the copy in between, which is fast.
+Closing the window lets a running Dropbox sync finish before the app quits;
+anything not sent yet is kept and sent on the next start.
+
+## Dropbox
+
+- **Connect** (Preferences → Sync → Dropbox): the browser opens Dropbox; after "Allow", Dropbox sends the browser back to `http://localhost:53682/dropbox`, where FocusFlow is listening, and syncing starts. The sign-in uses OAuth PKCE: no app secret ships with FocusFlow. The refresh token goes to the keyring.
+- FocusFlow only sees its own folder in Dropbox, `Apps/DigitalkuFocusFlow`, with the same layout as a sync folder (sync-design §3). A computer with the Dropbox client could sync that folder as a sync folder instead; the files are the same.
+- **Disconnect** stops syncing here, removes the sign-in from the keyring and ends it on Dropbox. Tasks stay on this computer.
+- The Dropbox app (`DigitalkuFocusFlow`, App folder access) needs, in its App Console: the redirect URI `http://localhost:53682/dropbox`, and the permissions `files.content.read` and `files.content.write`. Its app key is `DROPBOX_APP_KEY` in `sync.rs`.
+
+## Focus
+
+- **Focus** narrows every perspective to one project, or one folder with everything inside it. Focus on the selected project or folder (or the project of the selected action) with Ctrl+Shift+F, or the Focus button in its inspector. Press it again, or Unfocus in the banner, to see everything.
+- It stays while you switch perspectives. A banner names what is focused, and the subtitle says "Focused".
+- The **Inbox** is not narrowed: its items are in no project yet. Search and Recently deleted look everywhere too. The counts in the rail follow the focus.
+- Focused on a project, a new task added outside the Inbox, with nothing selected, goes into that project.
+- Focus, the quick filter, the view options and the inspector's state are kept after a restart, in this computer's device settings (`viewstate.rs`). They never sync.
+
+## Working with the list
+
+- **Sidebar**: a narrow rail, as in OmniFocus: each perspective is a colored icon with its name under it, and its count on the icon. Forecast comes right under the Inbox. Ctrl+1 to Ctrl+9 open them in order (Inbox, Forecast, Projects, Tags, Flagged, No Date, Review, Completed, Deleted); the main menu sits at the top of the rail.
+- **Projects column**: in Projects, a column beside the list holds the folders and the projects still to do, in order, each project with the icon of its type (parallel, sequential, single actions). Pick one to see only what is inside it in the list (the project's actions, or the folder's projects), always open, with its name as the title; the project itself is not repeated as a row. New tasks typed with nothing selected go into the picked project. New Project and New Folder sit at the foot of the column; they go into the picked folder (or the picked project's folder) and the new one is then picked. Click the picked one again to see every project. The column follows the focus, and hides while searching and on narrow windows.
+- **View options** (eye button): for each perspective, choose what to show of completed and dropped tasks (Hide, Recent: the last 7 days, All), deferred tasks (Hide, Soon: starting in the next 7 days, All) and waiting tasks (Hide, Show, Only). Each perspective starts at Recent, Soon and Show; a change is kept in this computer's database until you change it again.
+- **Inspector**: shown or hidden with the header button or `i`, and it stays that way; selecting a task no longer opens or closes it. With nothing selected it says so. Its top, as in the web FocusFlow: "Status: Active" (or Waiting, Completed, Dropped) over one segment of Active, Waiting (hourglass) and Completed, with the current one filled, then Drop and Delete. Picking a status reopens a done or dropped task first; Waiting is an active task waiting on someone else. Drop is lit while the task is dropped; click it again to undrop.
+- **+ menu** (the arrow beside +): New Task (`n`) and New Subtask (Shift+N) everywhere, each with its key; New Project (Shift+Ctrl+N) and New Folder only in Projects; New Tag only in Tags.
+- **New tasks**, as in OmniFocus: `n` or the + button opens an empty row in the list itself, right under the selected task and at its level (under a selected project: its last action; nothing selected: the end of the list). Type the title and press Enter; the task is added there and the next empty row opens under it. Tab and Shift+Tab in the row make it a subtask of the task above or move it back out. Escape, or clicking elsewhere, closes the row and keeps what was typed. The row is open from the start: Start, Due, Repeat, the project (or Inbox) and the flag can be set before Enter, and the task is added with them; the next empty row keeps the project and flag but starts without dates or repeat. Picking another project moves the row to the end of that project. In Flagged, Forecast and the other lists that are not an outline, the row shows under the selection but the task goes where that view puts new tasks (Flagged: the Inbox, flagged).
+- **Subtasks**: Shift+N, or New Subtask in the + menu or the right-click menu, opens the new-task row as the last subtask of the selected task (on a project the right-click menu says New Action). Tab and Shift+Tab (or Ctrl+] and Ctrl+[) indent the selected action into the one above it and outdent it again. Indent skips completed and dropped actions above; outdent never takes an action out of its project.
+- **Open row**, as in OmniFocus: the selected task opens in the list itself. Under its title: Start and Due (each with a calendar and Clear), Repeat, the project, its tags (the button opens the tag picker), the flag, and its note ("Add Note" when it has none). A task inside another task follows that task's dates and does not repeat, so its date buttons are greyed and Repeat is not there. Start is when the task becomes available; until then it is hidden like a deferred task, and the title line shows "Start {date}".
+- **Repeat**, as in the web FocusFlow: Never, Day, Week or Month, every N of them, and "Count from completion date". The button reads the rule back ("Every week on Monday", "Every 2 days after completion"); without a start date it asks for one to anchor the week or month. The rule is saved when its popover closes, by Escape or a click outside. Completing or dropping a repeating task adds the next one. A repeating task shows a repeat icon on its title line.
+- **Project** in the open row: a list of the Inbox and the projects still to do, the current one checked. Picking one moves the task there, at the end. The note saves when you leave it, or before another of these controls acts. While the row is open, the tags, dates and flag it shows are not repeated on the title line.
+- **Right click** a task, project, folder or tag (or press the Menu key or Shift+F10) for its menu: Complete, Flag, Waiting, New Subtask, Indent, Outdent, Focus, Drop, Delete.
+- **Drag and drop** in the Inbox and Projects. The pointer carries the row's name, and the row stays in place, dimmed. Drop on the middle of a row to put it inside (as its last subtask); between rows a line shows where it lands, starting at the level it will have. Right above a row's first subtask it becomes the first subtask. Under the last subtask of a group, move the pointer left or right to choose: it stays in the group, or leaves it one level at a time. Near the top or bottom of the list, the list scrolls. In Projects, drop an action onto a project in the column to move it there, or a project or folder onto a folder. After a drop, "Moved …" offers Undo. An action goes next to another action or into any task or project; a project goes next to another project or into a folder; a folder goes next to or into another folder. Nothing moves into itself. Drag only changes where something is; flags, dates and status stay with buttons.
+- **Several tasks at once**: Ctrl+click adds or removes a row, Shift+click selects a range, Shift+↑/↓ widens it, Ctrl+A selects every task shown, Escape clears it. Only tasks go together, and all actions or all projects (the kind of the first one picked); folders, tags and headers drop out of the selection. Rows stay closed while several are selected. The inspector then shows "3 tasks selected" and edits what they can share: status (Active, Waiting, Completed, Drop), Delete, project (actions only), Flagged, Start, Due, energy, and adding or taking off one tag (other tags stay). Each shows the shared value or "Mixed". Dates and energy go only on the tasks that carry their own; subtasks keep their action's. Completing asks first when it would also complete subtasks that are not selected. Titles, notes, repeat and project settings stay one task at a time. The keys x, f, w and Delete work on all of them; Delete removes them together, with one Undo in "Deleted 3 tasks". A selected subtask goes with its selected parent, so nothing moves or is deleted twice. Several selected rows do not drag; drag one row at a time. In Recently deleted, pick several rows the same way (or Ctrl+A) and restore them together with the inspector's Restore button.
+
+## Back Up and Restore
+
+- **Back Up** (main menu): saves every task, project, folder, tag and tag link to one JSON file you choose. Recently deleted and this computer's settings are not in it.
+- **Restore → From a FocusFlow Backup** (main menu): shows what the file holds and asks first. Restoring makes FocusFlow hold exactly what the backup holds, as one change that syncs out to other devices. Tasks that are not in the backup go to Recently deleted, and before anything changes a copy of what was there is saved as `backups/before-restore-….json` in the data folder; restore that file to go back.
+- **Restore → From FocusFlow Laravel** (temporary): reads the JSON export of the old web app (Settings → Backup → Export) and restores it the same way, mapped as in domain-model Appendix A. Tasks in the web app's Trash are left out. It goes away once the old data has moved over: delete `src/window/laravel.rs`, its menu item and action in `src/window.rs`, and `crates/store/src/laravel.rs`.
 
 ## Not done yet
 
-- Keeping the quick filter and the view toggles after a restart.
-- Repeat rules in the inspector.
+- Repeat rules in the inspector (they are in the open row).
 - Estimates and attachments.
-- Custom perspectives and Focus.
+- Custom perspectives.
 - Undo, other than the Undo button that appears after a delete.
-- Drag and drop to reorder or move tasks.
+- Drag and drop in Tags and Forecast, and onto the sidebar: left out on purpose (drag only moves things; see above).
 - Quick Entry behind a global shortcut.
 - Archive completed tasks.
-- Import from the Laravel app.
-- A `.desktop` file and an app icon.
+- Automatic daily local backups.

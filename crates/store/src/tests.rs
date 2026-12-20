@@ -360,3 +360,161 @@ fn device_settings_can_be_cleared_by_prefix() {
     );
     assert_eq!(s.device_setting("theme").unwrap().as_deref(), Some("dark"));
 }
+
+fn tag(name: &str) -> Tag {
+    Tag {
+        id: new_id(),
+        deleted: false,
+        created_at: at(),
+        name: name.into(),
+        parent_id: None,
+        order: OrderKey::first(),
+        status: TagStatus::Active,
+        color: Some("#14b8a6".into()),
+    }
+}
+
+fn link(t: &Task, g: &Tag) -> TaskTag {
+    TaskTag {
+        id: task_tag_id(t.id, g.id),
+        deleted: false,
+        created_at: at(),
+        task_id: t.id,
+        tag_id: g.id,
+        order: OrderKey::first(),
+    }
+}
+
+#[test]
+fn a_backup_holds_live_items_and_reads_back() {
+    let mut s = store(1);
+    let keep = task("Keep");
+    let mut gone = task("Gone");
+    let home = tag("Home");
+    s.write(&[&keep, &gone]).unwrap();
+    s.write(&[&home]).unwrap();
+    s.write(&[&link(&keep, &home), &link(&gone, &home)])
+        .unwrap();
+    gone.deleted = true;
+    s.write(&[&gone]).unwrap();
+
+    let b = backup::Backup::of(&s.load().unwrap().snapshot, at());
+    assert_eq!(b.tasks, vec![keep.clone()]);
+    assert_eq!(b.tags, vec![home.clone()]);
+    assert_eq!(
+        b.task_tags,
+        vec![link(&keep, &home)],
+        "no link of a deleted task"
+    );
+
+    let text = b.to_json();
+    let v: serde_json::Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(v["format"], "focusflow-backup");
+    assert_eq!(v["version"], 1);
+    assert_eq!(v["tasks"][0]["title"], "Keep");
+    assert_eq!(backup::Backup::parse(&text).unwrap(), b);
+    assert_eq!(
+        backup::Counts::of(&b.into_snapshot()),
+        backup::Counts {
+            folders: 0,
+            projects: 0,
+            tasks: 1,
+            tags: 1
+        }
+    );
+}
+
+#[test]
+fn a_backup_file_is_told_apart_from_others() {
+    use backup::{Backup, BackupError};
+    assert!(matches!(Backup::parse("{"), Err(BackupError::NotJson(_))));
+    assert!(matches!(Backup::parse("[]"), Err(BackupError::NotBackup)));
+    assert!(matches!(
+        Backup::parse(r#"{"version": 1, "projects": [], "tasks": []}"#),
+        Err(BackupError::Laravel)
+    ));
+    assert!(matches!(
+        Backup::parse(r#"{"format": "focusflow-backup", "version": 9}"#),
+        Err(BackupError::Newer(9))
+    ));
+    assert!(matches!(
+        Backup::parse(r#"{"format": "focusflow-backup", "version": 1, "created_at": "x"}"#),
+        Err(BackupError::Damaged(_))
+    ));
+}
+
+#[test]
+fn replacing_everything_deletes_what_the_backup_lacks_as_one_delete() {
+    let mut s = store(1);
+    let kept = task("Kept");
+    let mut project = task("Old project");
+    project.project = Some(focusflow_core::model::ProjectRole::new(
+        focusflow_core::model::ProjectType::Parallel,
+        None,
+    ));
+    let mut child = task("Old child");
+    child.parent_id = Some(project.id);
+    let home = tag("Home");
+    let old_tag = tag("Old tag");
+    s.write(&[&kept, &project, &child]).unwrap();
+    s.write(&[&home, &old_tag]).unwrap();
+    s.write(&[&link(&kept, &old_tag), &link(&child, &home)])
+        .unwrap();
+
+    // The backup: Kept renamed and tagged Home, one new task, Home only.
+    let mut backup = Snapshot::default();
+    let mut renamed = kept.clone();
+    renamed.title = "Kept, renamed".into();
+    let fresh = task("New");
+    backup.insert_task(renamed.clone());
+    backup.insert_task(fresh.clone());
+    backup.insert_tag(home.clone());
+    backup.insert_task_tag(link(&kept, &home));
+
+    advance(1000);
+    let r = s.replace_all(&backup).unwrap();
+    // Written: the renamed task, the new task, the new link (Home is equal).
+    assert_eq!(r.written, 3);
+    // Removed: the project, its child, the old tag, Kept's old link.
+    assert_eq!(r.removed, 4);
+
+    let snap = s.load().unwrap().snapshot;
+    let mut titles: Vec<&str> = snap.live_tasks().map(|t| t.title.as_str()).collect();
+    titles.sort();
+    assert_eq!(titles, ["Kept, renamed", "New"]);
+    assert!(snap.tag(old_tag.id).is_none());
+    let names: Vec<Uuid> = snap.links_of(kept.id).iter().map(|l| l.tag_id).collect();
+    assert_eq!(names, [home.id]);
+
+    // The removed tasks are one row of Recently deleted, and Restore brings
+    // the child back with its tag link.
+    let rows = s.recently_deleted().unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].title, "Old project");
+    assert_eq!(s.restore_group(project.id).unwrap().len(), 2);
+    assert!(
+        snap.task_tags
+            .get(&link(&child, &home).id)
+            .is_some_and(|l| !l.deleted),
+        "links of removed tasks stay"
+    );
+
+    // Doing it again changes nothing.
+    advance(1000);
+    assert_eq!(s.replace_all(&backup).unwrap(), Replaced::default());
+}
+
+#[test]
+fn replacing_brings_back_an_item_deleted_since() {
+    let mut s = store(1);
+    let mut t = task("Was there");
+    s.write(&[&t]).unwrap();
+    let backup = backup::Backup::of(&s.load().unwrap().snapshot, at()).into_snapshot();
+    advance(1000);
+    t.deleted = true;
+    s.write(&[&t]).unwrap();
+    advance(1000);
+    s.replace_all(&backup).unwrap();
+    assert!(s.load().unwrap().snapshot.task(t.id).is_some());
+    assert!(s.recently_deleted().unwrap().is_empty());
+}

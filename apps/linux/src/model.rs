@@ -6,13 +6,15 @@ use chrono::{Local, NaiveDate, Utc};
 use focusflow_core::compute::{Computed, Context, Kind, compute};
 use focusflow_core::ids::new_id;
 use focusflow_core::model::{
-    Folder, FolderStatus, ProjectRole, ProjectType, Settings, Tag, TagStatus, Task,
+    Folder, FolderStatus, ProjectRole, ProjectStatus, ProjectType, Settings, Tag, TagStatus, Task,
+    TaskStatus,
 };
 use focusflow_core::ops::{self, Changes, OpContext, Outcome};
 use focusflow_core::order::OrderKey;
 use focusflow_core::snapshot::{Snapshot, TreeIndex};
-use focusflow_core::views::{self, Ctx, Filter, Perspective, Toggles, View};
-use focusflow_store::{DeletedTask, Store, StoreError};
+use focusflow_core::views::{self, Ctx, Filter, Focus, Item, Perspective, Toggles, View};
+use focusflow_store::backup::Backup;
+use focusflow_store::{DeletedTask, Replaced, Store, StoreError};
 use uuid::Uuid;
 
 #[derive(Debug, thiserror::Error)]
@@ -23,16 +25,70 @@ pub enum ModelError {
     Op(#[from] ops::OpError),
     #[error("an item cannot move into itself")]
     Cycle,
+    #[error("{0}")]
+    NotThere(&'static str),
 }
 
 pub type Result<T> = std::result::Result<T, ModelError>;
+
+/// Where a moved item lands, next to or inside the item of a row.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Spot {
+    Before(Item),
+    After(Item),
+    /// The last child.
+    Into(Item),
+}
 
 /// Where a new task goes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Place {
     Inbox,
-    /// The last child of a project or action.
+    /// A child of a project or action.
     Under(Uuid),
+}
+
+/// A line of the folder and project column.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TreeLine {
+    pub item: Focus,
+    pub depth: u32,
+    pub name: String,
+    /// `None` for a folder.
+    pub kind: Option<ProjectType>,
+    pub on_hold: bool,
+}
+
+/// A task about to be added: its id, chosen up front so the list can
+/// point at it, where it goes, and what it starts with.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NewTask {
+    pub id: Uuid,
+    pub place: Place,
+    /// The sibling it comes right after; `None` puts it last.
+    pub after: Option<Uuid>,
+    pub flagged: bool,
+    pub tags: Vec<Uuid>,
+    pub start: Option<NaiveDate>,
+    pub due: Option<NaiveDate>,
+    /// Kept only where the task may repeat: the Inbox, or right in a
+    /// project (domain-model §7).
+    pub repeat: Option<focusflow_core::model::Repeat>,
+}
+
+impl NewTask {
+    pub fn new(place: Place) -> Self {
+        Self {
+            id: new_id(),
+            place,
+            after: None,
+            flagged: false,
+            tags: Vec::new(),
+            start: None,
+            due: None,
+            repeat: None,
+        }
+    }
 }
 
 pub struct Model {
@@ -117,6 +173,24 @@ impl Model {
         views::narrow(&self.ctx(), view, filter)
     }
 
+    /// Apply Focus to a view.
+    pub fn focus(&self, view: View, focus: Focus) -> View {
+        views::focus(&self.ctx(), view, focus)
+    }
+
+    /// Every live item, for a backup file.
+    pub fn backup(&self) -> Backup {
+        Backup::of(&self.snap, Utc::now())
+    }
+
+    /// Make the stored items those of a restored backup (one local change);
+    /// what it lacks goes to Recently deleted.
+    pub fn replace_all(&mut self, with: &Snapshot) -> Result<Replaced> {
+        let r = self.store.replace_all(with)?;
+        self.reload()?;
+        Ok(r)
+    }
+
     pub fn recently_deleted(&self) -> Result<Vec<DeletedTask>> {
         Ok(self.store.recently_deleted()?)
     }
@@ -157,7 +231,7 @@ impl Model {
         self.add_tagged_task(title, place, flagged, &[])
     }
 
-    /// Add a task with tags, in one change.
+    #[cfg(test)]
     pub fn add_tagged_task(
         &mut self,
         title: &str,
@@ -165,18 +239,45 @@ impl Model {
         flagged: bool,
         tags: &[Uuid],
     ) -> Result<Uuid> {
-        let parent = match place {
+        let new = NewTask {
+            flagged,
+            tags: tags.to_vec(),
+            ..NewTask::new(place)
+        };
+        self.insert_task(&new, title, &new.tags)
+    }
+
+    /// Add a task with tags, in one change.
+    fn insert_task(&mut self, new: &NewTask, title: &str, tags: &[Uuid]) -> Result<Uuid> {
+        let parent = match new.place {
             Place::Inbox => None,
             Place::Under(p) => Some(p),
         };
-        let mut t = Task::new(
-            new_id(),
-            title.trim(),
-            self.order_at_end(parent),
-            Utc::now(),
-        );
+        // Right after `after` when it is a sibling; last otherwise.
+        let order = match new.after {
+            Some(a) => {
+                let level = self.task_level(parent);
+                if level.iter().any(|(id, _)| *id == a) {
+                    let (key, rekeyed) = Self::key_in(&level, new.id, Some((a, false)));
+                    self.rekey(&rekeyed)?;
+                    key
+                } else {
+                    self.order_at_end(parent)
+                }
+            }
+            None => self.order_at_end(parent),
+        };
+        let mut t = Task::new(new.id, title.trim(), order, Utc::now());
         t.parent_id = parent;
-        t.flagged = flagged;
+        t.flagged = new.flagged;
+        // Dates and repeat belong to top-level actions; one inside another
+        // follows it (domain-model §4, §7).
+        let top_level = parent.is_none_or(|p| self.snap.task(p).is_some_and(Task::is_project));
+        if top_level {
+            t.start_date = new.start;
+            t.due_date = new.due;
+            t.repeat = new.repeat;
+        }
         let id = t.id;
         self.snap.insert_task(t);
         let mut changes = Changes::default();
@@ -193,8 +294,7 @@ impl Model {
         Ok(id)
     }
 
-    /// Quick entry: `#name` words that name an existing tag put that tag on
-    /// the task and leave the title. Other words, `#123` included, stay.
+    #[cfg(test)]
     pub fn add_from_text(
         &mut self,
         text: &str,
@@ -202,13 +302,25 @@ impl Model {
         flagged: bool,
         tags: &[Uuid],
     ) -> Result<Uuid> {
+        let new = NewTask {
+            flagged,
+            tags: tags.to_vec(),
+            ..NewTask::new(place)
+        };
+        self.add_new(&new, text)
+    }
+
+    /// A typed task: `#name` words that name an existing tag put that tag
+    /// on it and leave the title. Other words, `#123` included, stay. The
+    /// tags of `new` come after the typed ones.
+    pub fn add_new(&mut self, new: &NewTask, text: &str) -> Result<Uuid> {
         let (title, mut found) = self.split_tags(text);
-        for t in tags {
+        for t in &new.tags {
             if !found.contains(t) {
                 found.push(*t);
             }
         }
-        self.add_tagged_task(&title, place, flagged, &found)
+        self.insert_task(new, &title, &found)
     }
 
     /// The title without the `#tag` words that name a tag, and those tags.
@@ -340,6 +452,402 @@ impl Model {
             t.folder_id = None;
             t.order = order;
         })
+    }
+
+    /// Actions under `parent` (the Inbox for `None`), in order, with keys.
+    fn task_level(&self, parent: Option<Uuid>) -> Vec<(Uuid, OrderKey)> {
+        let ids: Vec<Uuid> = match parent {
+            Some(p) => self.index.children(p).to_vec(),
+            None => self.index.roots().to_vec(),
+        };
+        let mut out: Vec<(Uuid, OrderKey)> = ids
+            .into_iter()
+            .filter_map(|id| self.snap.task(id))
+            .filter(|t| !t.is_project())
+            .map(|t| (t.id, t.order.clone()))
+            .collect();
+        out.sort_by(|a, b| (&a.1, a.0).cmp(&(&b.1, b.0)));
+        out
+    }
+
+    /// Folders and projects in `folder` (the top level for `None`), in order.
+    fn folder_level(&self, folder: Option<Uuid>) -> Vec<(Uuid, OrderKey)> {
+        let live = |f: Option<Uuid>| f.filter(|f| self.snap.folder(*f).is_some());
+        let mut out: Vec<(Uuid, OrderKey)> = self
+            .snap
+            .folders
+            .values()
+            .filter(|f| !f.deleted && live(f.parent_id) == folder)
+            .map(|f| (f.id, f.order.clone()))
+            .chain(
+                self.snap
+                    .live_tasks()
+                    .filter(|t| t.is_project() && live(t.folder_id) == folder)
+                    .map(|t| (t.id, t.order.clone())),
+            )
+            .collect();
+        out.sort_by(|a, b| (&a.1, a.0).cmp(&(&b.1, b.0)));
+        out
+    }
+
+    /// The folders and projects for the column beside the Projects list,
+    /// in outline order: only what is still to do (no dropped folders, no
+    /// completed or dropped projects). With `within`, only that folder and
+    /// what is inside it, or only that project.
+    pub fn project_tree(&self, within: Option<Focus>) -> Vec<TreeLine> {
+        let mut out = Vec::new();
+        match within {
+            None => self.push_tree(&mut out, None, 0),
+            Some(Focus::Folder(f)) => {
+                if self.push_line(&mut out, f, 0) {
+                    self.push_tree(&mut out, Some(f), 1);
+                }
+            }
+            Some(Focus::Project(p)) => {
+                self.push_line(&mut out, p, 0);
+            }
+        }
+        out
+    }
+
+    fn push_tree(&self, out: &mut Vec<TreeLine>, folder: Option<Uuid>, depth: u32) {
+        for (id, _) in self.folder_level(folder) {
+            if self.push_line(out, id, depth) && self.snap.folder(id).is_some() {
+                self.push_tree(out, Some(id), depth + 1);
+            }
+        }
+    }
+
+    /// Add the line for a folder or project; whether it was added.
+    fn push_line(&self, out: &mut Vec<TreeLine>, id: Uuid, depth: u32) -> bool {
+        let line = if let Some(f) = self.snap.folder(id) {
+            (!f.deleted && f.status == FolderStatus::Active).then(|| TreeLine {
+                item: Focus::Folder(id),
+                depth,
+                name: f.name.clone(),
+                kind: None,
+                on_hold: false,
+            })
+        } else {
+            self.snap.task(id).and_then(|t| {
+                let role = t.project.as_ref()?;
+                (!t.deleted && t.status == TaskStatus::Active).then(|| TreeLine {
+                    item: Focus::Project(id),
+                    depth,
+                    name: t.title.clone(),
+                    kind: Some(role.kind),
+                    on_hold: role.status == ProjectStatus::OnHold,
+                })
+            })
+        };
+        line.map(|l| out.push(l)).is_some()
+    }
+
+    /// Where `moving` goes in `level`: just before `before` (at the end
+    /// for `None`), or just after `after`. Its key, and new keys for the
+    /// siblings right after that spot which share the key in front of it:
+    /// two devices can hand out the same key, and nothing fits between
+    /// equal keys.
+    fn key_in(
+        level: &[(Uuid, OrderKey)],
+        moving: Uuid,
+        anchor: Option<(Uuid, bool)>,
+    ) -> (OrderKey, Vec<(Uuid, OrderKey)>) {
+        let rest: Vec<&(Uuid, OrderKey)> = level.iter().filter(|(id, _)| *id != moving).collect();
+        // Index of the first item that comes after the moved one.
+        let at = match anchor {
+            None => rest.len(),
+            Some((id, before)) => match rest.iter().position(|(x, _)| *x == id) {
+                Some(i) if before => i,
+                Some(i) => i + 1,
+                None => rest.len(),
+            },
+        };
+        let prev = at.checked_sub(1).and_then(|i| rest.get(i)).map(|(_, k)| k);
+        let tied = rest[at..]
+            .iter()
+            .take_while(|(_, k)| prev.is_some_and(|p| k <= p))
+            .count();
+        let bound = rest.get(at + tied).map(|(_, k)| k);
+        let mut keys = Vec::with_capacity(tied + 1);
+        let mut last = prev.cloned();
+        for _ in 0..=tied {
+            let k = OrderKey::between(last.as_ref(), bound)
+                .unwrap_or_else(|_| OrderKey::after(last.as_ref()));
+            last = Some(k.clone());
+            keys.push(k);
+        }
+        let rekeyed = rest[at..at + tied]
+            .iter()
+            .map(|(id, _)| *id)
+            .zip(keys.drain(1..))
+            .collect();
+        (keys.remove(0), rekeyed)
+    }
+
+    /// Give siblings the keys `key_in` asked for.
+    fn rekey(&mut self, keys: &[(Uuid, OrderKey)]) -> Result<()> {
+        if keys.is_empty() {
+            return Ok(());
+        }
+        let mut tasks = Vec::new();
+        let mut folders = Vec::new();
+        for (id, k) in keys {
+            if let Some(t) = self.snap.task(*id) {
+                tasks.push(Task {
+                    order: k.clone(),
+                    ..t.clone()
+                });
+            } else if let Some(f) = self.snap.folder(*id) {
+                folders.push(Folder {
+                    order: k.clone(),
+                    ..f.clone()
+                });
+            }
+        }
+        if !tasks.is_empty() {
+            self.store.write(&tasks.iter().collect::<Vec<_>>())?;
+        }
+        if !folders.is_empty() {
+            self.store.write(&folders.iter().collect::<Vec<_>>())?;
+        }
+        self.reload()?;
+        Ok(())
+    }
+
+    /// Whether `id` is `target` or above it.
+    fn task_holds(&self, id: Uuid, target: Uuid) -> bool {
+        let mut cur = Some(target);
+        let mut seen = Vec::new();
+        while let Some(c) = cur {
+            if c == id {
+                return true;
+            }
+            if seen.contains(&c) {
+                break;
+            }
+            seen.push(c);
+            cur = self.snap.task(c).and_then(|t| t.parent_id);
+        }
+        false
+    }
+
+    fn folder_holds(&self, id: Uuid, target: Uuid) -> bool {
+        let mut cur = Some(target);
+        let mut seen = Vec::new();
+        while let Some(c) = cur {
+            if c == id {
+                return true;
+            }
+            if seen.contains(&c) {
+                break;
+            }
+            seen.push(c);
+            cur = self.snap.folder(c).and_then(|f| f.parent_id);
+        }
+        false
+    }
+
+    /// Where an item sits now, as a spot `move_item` can put it back to:
+    /// after the one before it, before the one after it, or into its
+    /// project or folder. `None` for an Inbox action alone at the top, a
+    /// project or folder alone at the top, or a tag.
+    pub fn spot_of(&self, what: Item) -> Option<Spot> {
+        let (level, holder) = match what {
+            Item::Task(id) => {
+                let t = self.snap.task(id)?;
+                if t.is_project() {
+                    (
+                        self.folder_level(t.folder_id),
+                        t.folder_id.map(Item::Folder),
+                    )
+                } else {
+                    (self.task_level(t.parent_id), t.parent_id.map(Item::Task))
+                }
+            }
+            Item::Folder(id) => {
+                let f = self.snap.folder(id)?;
+                (
+                    self.folder_level(f.parent_id),
+                    f.parent_id.map(Item::Folder),
+                )
+            }
+            Item::Tag(_) => return None,
+        };
+        let item_of = |id: Uuid| {
+            if self.snap.folder(id).is_some() {
+                Item::Folder(id)
+            } else {
+                Item::Task(id)
+            }
+        };
+        let at = level
+            .iter()
+            .position(|(id, _)| Item::Task(*id) == what || Item::Folder(*id) == what)?;
+        if let Some((prev, _)) = at.checked_sub(1).and_then(|i| level.get(i)) {
+            return Some(Spot::After(item_of(*prev)));
+        }
+        if let Some((next, _)) = level.get(at + 1) {
+            return Some(Spot::Before(item_of(*next)));
+        }
+        holder.map(Spot::Into)
+    }
+
+    /// Move a task, project or folder next to or into the item of a row
+    /// (drag and drop, indent, outdent). Returns whether anything changed.
+    pub fn move_item(&mut self, what: Item, spot: Spot) -> Result<bool> {
+        let target = match spot {
+            Spot::Before(t) | Spot::After(t) | Spot::Into(t) => t,
+        };
+        if target == what {
+            return Ok(false);
+        }
+        match what {
+            Item::Task(id) => {
+                let Some(t) = self.snap.task(id) else {
+                    return Err(ops::OpError::NotFound(id).into());
+                };
+                if t.is_project() {
+                    self.move_project_to(id, spot)
+                } else {
+                    self.move_action_to(id, spot)
+                }
+            }
+            Item::Folder(id) => self.move_folder_to(id, spot),
+            Item::Tag(_) => Ok(false),
+        }
+    }
+
+    fn move_action_to(&mut self, id: Uuid, spot: Spot) -> Result<bool> {
+        let (target, anchor) = match spot {
+            Spot::Into(Item::Task(r)) => (r, None),
+            Spot::Before(Item::Task(r)) => (r, Some(true)),
+            Spot::After(Item::Task(r)) => (r, Some(false)),
+            _ => {
+                return Err(ModelError::NotThere(
+                    "An action goes into a project or next to another action",
+                ));
+            }
+        };
+        let Some(r) = self.snap.task(target) else {
+            return Err(ops::OpError::NotFound(target).into());
+        };
+        let (parent, anchor) = match anchor {
+            None => (Some(target), None),
+            Some(_) if r.is_project() => {
+                return Err(ModelError::NotThere("Drop the action onto the project"));
+            }
+            Some(before) => (r.parent_id, Some((target, before))),
+        };
+        if let Some(p) = parent
+            && self.task_holds(id, p)
+        {
+            return Err(ModelError::Cycle);
+        }
+        let (order, rekeyed) = Self::key_in(&self.task_level(parent), id, anchor);
+        self.rekey(&rekeyed)?;
+        self.edit_task(id, |t| {
+            t.parent_id = parent;
+            t.folder_id = None;
+            t.order = order;
+        })
+    }
+
+    fn move_project_to(&mut self, id: Uuid, spot: Spot) -> Result<bool> {
+        let (folder, anchor) = match spot {
+            Spot::Into(Item::Folder(f)) => (Some(f), None),
+            Spot::Before(Item::Folder(f)) | Spot::After(Item::Folder(f)) => {
+                let parent = self.snap.folder(f).and_then(|x| x.parent_id);
+                (parent, Some((f, matches!(spot, Spot::Before(_)))))
+            }
+            Spot::Before(Item::Task(p)) | Spot::After(Item::Task(p))
+                if self.snap.task(p).is_some_and(|t| t.is_project()) =>
+            {
+                let folder = self.snap.task(p).and_then(|t| t.folder_id);
+                (folder, Some((p, matches!(spot, Spot::Before(_)))))
+            }
+            _ => {
+                return Err(ModelError::NotThere(
+                    "A project goes into a folder or next to another project",
+                ));
+            }
+        };
+        let (order, rekeyed) = Self::key_in(&self.folder_level(folder), id, anchor);
+        self.rekey(&rekeyed)?;
+        self.edit_task(id, |t| {
+            t.folder_id = folder;
+            t.order = order;
+        })
+    }
+
+    fn move_folder_to(&mut self, id: Uuid, spot: Spot) -> Result<bool> {
+        let (parent, anchor) = match spot {
+            Spot::Into(Item::Folder(f)) => (Some(f), None),
+            Spot::Before(Item::Folder(f)) | Spot::After(Item::Folder(f)) => {
+                let parent = self.snap.folder(f).and_then(|x| x.parent_id);
+                (parent, Some((f, matches!(spot, Spot::Before(_)))))
+            }
+            Spot::Before(Item::Task(p)) | Spot::After(Item::Task(p))
+                if self.snap.task(p).is_some_and(|t| t.is_project()) =>
+            {
+                let folder = self.snap.task(p).and_then(|t| t.folder_id);
+                (folder, Some((p, matches!(spot, Spot::Before(_)))))
+            }
+            _ => {
+                return Err(ModelError::NotThere(
+                    "A folder goes into another folder or next to one",
+                ));
+            }
+        };
+        if let Some(p) = parent
+            && self.folder_holds(id, p)
+        {
+            return Err(ModelError::Cycle);
+        }
+        let (order, rekeyed) = Self::key_in(&self.folder_level(parent), id, anchor);
+        self.rekey(&rekeyed)?;
+        self.edit_folder(id, |f| {
+            f.parent_id = parent;
+            f.order = order;
+        })
+    }
+
+    /// Make an action the last step of the action above it.
+    pub fn indent(&mut self, id: Uuid) -> Result<bool> {
+        let Some(t) = self.snap.task(id) else {
+            return Ok(false);
+        };
+        if t.is_project() {
+            return Ok(false);
+        }
+        let level = self.task_level(t.parent_id);
+        let Some(at) = level.iter().position(|(x, _)| *x == id) else {
+            return Ok(false);
+        };
+        // The nearest one above that is still to be done: a done one is
+        // usually hidden, and the action would vanish into it.
+        let above = level[..at].iter().rev().find(|(x, _)| {
+            self.snap
+                .task(*x)
+                .is_some_and(|t| t.status == focusflow_core::model::TaskStatus::Active)
+        });
+        match above {
+            Some((p, _)) => self.move_item(Item::Task(id), Spot::Into(Item::Task(*p))),
+            None => Ok(false),
+        }
+    }
+
+    /// Make a step an action of its own, right after the action it was in.
+    /// A project's actions stay in it.
+    pub fn outdent(&mut self, id: Uuid) -> Result<bool> {
+        let Some(parent) = self.snap.task(id).and_then(|t| self.snap.parent_of(t)) else {
+            return Ok(false);
+        };
+        if parent.is_project() {
+            return Ok(false);
+        }
+        let parent = parent.id;
+        self.move_item(Item::Task(id), Spot::After(Item::Task(parent)))
     }
 
     /// Move a project into a folder (`None`: the top level).
@@ -693,12 +1201,7 @@ impl Model {
 
     /// Folders in outline order, each with its depth.
     pub fn folders(&self) -> Vec<(Uuid, String, u32)> {
-        let all = Toggles {
-            show_deferred: true,
-            show_completed: true,
-            show_waiting: true,
-        };
-        self.view(Perspective::Projects, all)
+        self.view(Perspective::Projects, Toggles::ALL)
             .rows()
             .filter_map(|r| match r.item {
                 views::Item::Folder(id) => {
@@ -733,6 +1236,9 @@ impl Model {
             .is_some_and(|t| t.status == focusflow_core::model::TaskStatus::Completed)
     }
 }
+
+mod bulk;
+pub use bulk::Status as BulkStatus;
 
 #[cfg(test)]
 mod tests;

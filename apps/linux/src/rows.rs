@@ -8,9 +8,11 @@ use focusflow_core::views::{self, Group, Item, View};
 use focusflow_store::DeletedTask;
 use gtk::glib;
 use gtk::prelude::*;
+use std::rc::Rc;
 use uuid::Uuid;
 
 use crate::model::Model;
+use crate::openrow::{self, Edit, OpenFields, Target};
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum RowData {
@@ -38,6 +40,12 @@ pub enum RowData {
         title: String,
         when: String,
     },
+    /// The row a new task is typed into, where it will go, open with what
+    /// it will be added with.
+    Draft {
+        depth: u32,
+        open: OpenFields,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -63,6 +71,9 @@ pub struct TaskRow {
     pub starts: Option<String>,
     /// Name and color of each tag, in the task's order.
     pub tags: Vec<(String, Option<String>)>,
+    /// What the row shows when it is open, and the note.
+    pub open: OpenFields,
+    pub note: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -240,6 +251,28 @@ pub fn task_row(
             .into_iter()
             .map(|t| (t.name.clone(), t.color.clone()))
             .collect(),
+        open: {
+            let follows = !m.owns_dates(id);
+            let (start, due) = if follows {
+                (s.effective_start, s.effective_due)
+            } else {
+                (t.start_date, t.due_date)
+            };
+            let top = focusflow_core::repeat::may_repeat(&m.snap, t);
+            OpenFields {
+                start: start.map(|d| (d, short_date(d, today))),
+                due: due.map(|d| (d, short_date(d, today))),
+                dates_follow: follows,
+                repeat: t.repeat.filter(|_| top),
+                can_repeat: top,
+                project: top.then(|| {
+                    m.project_of(id)
+                        .map_or_else(|| "Inbox".to_string(), |p| p.title.clone())
+                }),
+                flagged: t.flagged,
+            }
+        },
+        note: t.note.clone(),
     })
 }
 
@@ -271,10 +304,13 @@ pub fn deleted_rows(items: &[DeletedTask]) -> Vec<RowData> {
 // Widgets
 
 /// What a row's buttons ask the window to do.
+#[derive(Clone)]
 pub enum RowAction {
     Toggle(Uuid),
     Expand(Uuid),
     Restore(Uuid),
+    /// A change from an open row.
+    Edit(Target, Edit),
 }
 
 /// `#rrggbb`, the only color form stored (the Laravel app used it too).
@@ -301,7 +337,53 @@ fn pill(text: &str, class: &str) -> gtk::Label {
     l
 }
 
-pub fn make_widget(row: &RowData, act: std::rc::Rc<dyn Fn(RowAction)>) -> gtk::Widget {
+/// What a row's controls call.
+type Act = Rc<dyn Fn(RowAction)>;
+
+mod gate {
+    use gtk::glib;
+    use gtk::glib::prelude::*;
+    use gtk::glib::subclass::prelude::*;
+    use std::cell::Cell;
+
+    mod imp {
+        use super::*;
+
+        #[derive(glib::Properties, Default)]
+        #[properties(wrapper_type = super::OpenGate)]
+        pub struct OpenGate {
+            #[property(get, set)]
+            open: Cell<bool>,
+        }
+
+        #[glib::object_subclass]
+        impl ObjectSubclass for OpenGate {
+            const NAME: &'static str = "FfOpenGate";
+            type Type = super::OpenGate;
+        }
+
+        #[glib::derived_properties]
+        impl ObjectImpl for OpenGate {}
+    }
+
+    glib::wrapper! {
+        /// Whether a selected task row opens: only while it is selected
+        /// alone. Several selected rows stay closed.
+        pub struct OpenGate(ObjectSubclass<imp::OpenGate>);
+    }
+
+    impl Default for OpenGate {
+        fn default() -> Self {
+            glib::Object::builder().property("open", true).build()
+        }
+    }
+}
+pub use gate::OpenGate;
+
+/// The widget for `row`. A task row opens while `item` is selected, as in
+/// OmniFocus: its dates, repeat, project, tags and note show under the
+/// title, to edit there (see `openrow`).
+pub fn make_widget(row: &RowData, act: Act, item: &gtk::ListItem, gate: &OpenGate) -> gtk::Widget {
     let line = gtk::Box::new(gtk::Orientation::Horizontal, 8);
     line.set_margin_top(3);
     line.set_margin_bottom(3);
@@ -373,104 +455,8 @@ pub fn make_widget(row: &RowData, act: std::rc::Rc<dyn Fn(RowAction)>) -> gtk::W
                 TagStatus::Active => {}
             }
         }
-        RowData::Task(t) => {
-            line.set_margin_start(6 + 20 * t.depth as i32);
-            line.append(&expander_button(t.id, t.has_children, t.expanded, &act));
-            let check = gtk::CheckButton::new();
-            check.set_active(t.completed);
-            check.set_valign(gtk::Align::Center);
-            check.set_focus_on_click(false);
-            check.set_tooltip_text(Some(if t.completed {
-                "Mark incomplete"
-            } else {
-                "Complete"
-            }));
-            if t.is_project {
-                check.add_css_class("ff-project-check");
-            }
-            {
-                let act = act.clone();
-                let id = t.id;
-                let was = t.completed;
-                check.connect_toggled(move |c| {
-                    if c.is_active() != was {
-                        act(RowAction::Toggle(id));
-                    }
-                });
-            }
-            line.append(&check);
-
-            let text = gtk::Box::new(gtk::Orientation::Horizontal, 6);
-            text.set_hexpand(true);
-            let title = gtk::Label::new(Some(&t.title));
-            title.set_xalign(0.0);
-            title.set_ellipsize(gtk::pango::EllipsizeMode::End);
-            if t.is_project {
-                title.add_css_class("heading");
-            }
-            if t.completed || t.dropped {
-                title.add_css_class("ff-done");
-            } else if t.dim {
-                title.add_css_class("dim-label");
-            }
-            text.append(&title);
-            if t.has_note {
-                let n = gtk::Image::from_icon_name("document-edit-symbolic");
-                n.add_css_class("dim-label");
-                n.set_tooltip_text(Some("Has a note"));
-                text.append(&n);
-            }
-            if let Some(ctx) = &t.context {
-                let c = gtk::Label::new(Some(ctx));
-                c.add_css_class("caption");
-                c.add_css_class("dim-label");
-                c.set_ellipsize(gtk::pango::EllipsizeMode::End);
-                text.append(&c);
-            }
-            line.append(&text);
-
-            for (name, color) in t.tags.iter().take(TAGS_SHOWN) {
-                let p = pill("", "ff-tag");
-                p.set_markup(&format!(
-                    "{}{}",
-                    color_dot(color.as_deref()),
-                    glib::markup_escape_text(name)
-                ));
-                line.append(&p);
-            }
-            if t.tags.len() > TAGS_SHOWN {
-                let more = pill(&format!("+{}", t.tags.len() - TAGS_SHOWN), "ff-tag");
-                let names: Vec<&str> = t.tags.iter().map(|(n, _)| n.as_str()).collect();
-                more.set_tooltip_text(Some(&names.join(", ")));
-                line.append(&more);
-            }
-            if t.on_hold {
-                line.append(&pill("On hold", "ff-muted"));
-            }
-            if t.waiting {
-                line.append(&pill("Waiting", "ff-waiting"));
-            }
-            if t.dropped {
-                line.append(&pill("Dropped", "ff-muted"));
-            }
-            if let Some(s) = &t.starts {
-                line.append(&pill(&format!("Starts {s}"), "ff-muted"));
-            }
-            if let Some((d, class)) = &t.due {
-                let class = match class {
-                    DueClass::Overdue => "ff-overdue",
-                    DueClass::Soon => "ff-soon",
-                    DueClass::Later => "ff-muted",
-                };
-                line.append(&pill(&format!("Due {d}"), class));
-            }
-            if t.flagged {
-                let f = gtk::Image::from_icon_name("emoji-flags-symbolic");
-                f.add_css_class("ff-flag");
-                f.set_tooltip_text(Some("Flagged"));
-                line.append(&f);
-            }
-        }
+        RowData::Task(t) => return task_widget(t, &act, item, gate),
+        RowData::Draft { depth, open } => return draft_widget(*depth, open, &act),
         RowData::Deleted { id, title, when } => {
             line.set_margin_start(12);
             let l = gtk::Label::new(Some(title));
@@ -492,12 +478,235 @@ pub fn make_widget(row: &RowData, act: std::rc::Rc<dyn Fn(RowAction)>) -> gtk::W
     line.upcast()
 }
 
-fn expander_button(
-    id: Uuid,
-    has_children: bool,
-    expanded: bool,
-    act: &std::rc::Rc<dyn Fn(RowAction)>,
-) -> gtk::Widget {
+fn task_widget(t: &TaskRow, act: &Act, item: &gtk::ListItem, gate: &OpenGate) -> gtk::Widget {
+    // Expander and check, then the title line; the open part goes under
+    // the title.
+    let grid = gtk::Grid::builder()
+        .column_spacing(8)
+        .margin_top(3)
+        .margin_bottom(3)
+        .margin_end(12)
+        .margin_start(6 + 20 * t.depth as i32)
+        .build();
+    grid.attach(
+        &expander_button(t.id, t.has_children, t.expanded, act),
+        0,
+        0,
+        1,
+        1,
+    );
+    let check = gtk::CheckButton::new();
+    check.set_active(t.completed);
+    check.set_valign(gtk::Align::Center);
+    check.set_focus_on_click(false);
+    check.set_tooltip_text(Some(if t.completed {
+        "Mark incomplete"
+    } else {
+        "Complete"
+    }));
+    if t.is_project {
+        check.add_css_class("ff-project-check");
+    }
+    {
+        let act = act.clone();
+        let id = t.id;
+        let was = t.completed;
+        check.connect_toggled(move |c| {
+            if c.is_active() != was {
+                act(RowAction::Toggle(id));
+            }
+        });
+    }
+    grid.attach(&check, 1, 0, 1, 1);
+
+    let line = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+    line.set_hexpand(true);
+    let text = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+    text.set_hexpand(true);
+    let title = gtk::Label::new(Some(&t.title));
+    title.set_xalign(0.0);
+    title.set_ellipsize(gtk::pango::EllipsizeMode::End);
+    if t.is_project {
+        title.add_css_class("heading");
+    }
+    if t.completed || t.dropped {
+        title.add_css_class("ff-done");
+    } else if t.dim {
+        title.add_css_class("dim-label");
+    }
+    text.append(&title);
+    // What the open row shows itself hides from the title line then.
+    let mut closed_only: Vec<gtk::Widget> = Vec::new();
+    if t.has_note {
+        let n = gtk::Image::from_icon_name("document-edit-symbolic");
+        n.add_css_class("dim-label");
+        n.set_tooltip_text(Some("Has a note"));
+        text.append(&n);
+        closed_only.push(n.upcast());
+    }
+    if let Some(ctx) = &t.context {
+        let c = gtk::Label::new(Some(ctx));
+        c.add_css_class("caption");
+        c.add_css_class("dim-label");
+        c.set_ellipsize(gtk::pango::EllipsizeMode::End);
+        text.append(&c);
+    }
+    line.append(&text);
+
+    for (name, color) in t.tags.iter().take(TAGS_SHOWN) {
+        let p = pill("", "ff-tag");
+        p.set_markup(&format!(
+            "{}{}",
+            color_dot(color.as_deref()),
+            glib::markup_escape_text(name)
+        ));
+        line.append(&p);
+        closed_only.push(p.upcast());
+    }
+    if t.tags.len() > TAGS_SHOWN {
+        let more = pill(&format!("+{}", t.tags.len() - TAGS_SHOWN), "ff-tag");
+        let names: Vec<&str> = t.tags.iter().map(|(n, _)| n.as_str()).collect();
+        more.set_tooltip_text(Some(&names.join(", ")));
+        line.append(&more);
+        closed_only.push(more.upcast());
+    }
+    if t.on_hold {
+        line.append(&pill("On hold", "ff-muted"));
+    }
+    if t.waiting {
+        line.append(&pill("Waiting", "ff-waiting"));
+    }
+    if t.dropped {
+        line.append(&pill("Dropped", "ff-muted"));
+    }
+    if let Some(r) = &t.open.repeat {
+        let icon = gtk::Image::from_icon_name("media-playlist-repeat-symbolic");
+        icon.add_css_class("dim-label");
+        icon.set_tooltip_text(Some(&openrow::repeat_summary(
+            r,
+            t.open.start.as_ref().map(|(d, _)| *d),
+        )));
+        line.append(&icon);
+        closed_only.push(icon.upcast());
+    }
+    if let Some(s) = &t.starts {
+        let p = pill(&format!("Start {s}"), "ff-muted");
+        line.append(&p);
+        closed_only.push(p.upcast());
+    }
+    if let Some((d, class)) = &t.due {
+        let class = match class {
+            DueClass::Overdue => "ff-overdue",
+            DueClass::Soon => "ff-soon",
+            DueClass::Later => "ff-muted",
+        };
+        let p = pill(&format!("Due {d}"), class);
+        line.append(&p);
+        closed_only.push(p.upcast());
+    }
+    if t.flagged {
+        let f = gtk::Image::from_icon_name("emoji-flags-symbolic");
+        f.add_css_class("ff-flag");
+        f.set_tooltip_text(Some("Flagged"));
+        line.append(&f);
+        closed_only.push(f.upcast());
+    }
+    grid.attach(&line, 2, 0, 1, 1);
+
+    // The open part, built the first time it shows.
+    let open = gtk::Box::new(gtk::Orientation::Vertical, 2);
+    open.add_css_class("ff-open");
+    {
+        let t = t.clone();
+        let act = act.clone();
+        open.connect_map(move |open| {
+            if open.first_child().is_none() {
+                fill_open(open, &t, &act);
+            }
+        });
+    }
+    grid.attach(&open, 2, 1, 1, 1);
+    // Open while selected alone. Weak on both ends: the row widget must
+    // not keep its list item alive.
+    let is_open = |want: bool| {
+        gtk::ClosureExpression::new::<bool>(
+            [
+                gtk::ObjectExpression::new(item).chain_property::<gtk::ListItem>("selected"),
+                gtk::ObjectExpression::new(gate).chain_property::<OpenGate>("open"),
+            ],
+            glib::closure!(
+                move |_: Option<glib::Object>, selected: bool, alone: bool| {
+                    (selected && alone) == want
+                }
+            ),
+        )
+    };
+    is_open(true).bind(&open, "visible", None::<&glib::Object>);
+    for w in &closed_only {
+        is_open(false).bind(w, "visible", None::<&glib::Object>);
+    }
+    grid.upcast()
+}
+
+/// The open part of a task row: its controls, then its note.
+fn fill_open(open: &gtk::Box, t: &TaskRow, act: &Act) {
+    let target = Target::Task(t.id);
+    let to_act = {
+        let act = act.clone();
+        move |e: Edit| act(RowAction::Edit(target, e))
+    };
+    let (note, save_note) = openrow::note(&t.note, Rc::new(to_act.clone()));
+    // Every other control saves the note first: its change rebuilds the row.
+    let send: openrow::Send = Rc::new(move |e| {
+        save_note();
+        to_act(e);
+    });
+    let tags: Vec<&str> = t.tags.iter().map(|(n, _)| n.as_str()).collect();
+    open.append(&openrow::controls(
+        &t.open,
+        target,
+        Some(&tags.join(", ")),
+        &send,
+    ));
+    open.append(&note);
+}
+
+/// The new-task row: where the title is typed, with what the task will be
+/// added with under it.
+fn draft_widget(depth: u32, open: &OpenFields, act: &Act) -> gtk::Widget {
+    let grid = gtk::Grid::builder()
+        .column_spacing(8)
+        .margin_top(3)
+        .margin_bottom(3)
+        .margin_end(12)
+        .margin_start(6 + 20 * depth as i32)
+        .build();
+    grid.add_css_class("ff-draft-row");
+    let spacer = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+    spacer.set_size_request(24, -1);
+    grid.attach(&spacer, 0, 0, 1, 1);
+    let check = gtk::CheckButton::new();
+    check.set_valign(gtk::Align::Center);
+    check.set_sensitive(false);
+    grid.attach(&check, 1, 0, 1, 1);
+    let entry = gtk::Entry::builder()
+        .placeholder_text("New task — Enter adds, Escape closes")
+        .hexpand(true)
+        .build();
+    entry.add_css_class("flat");
+    entry.add_css_class("ff-draft");
+    grid.attach(&entry, 2, 0, 1, 1);
+    let send: openrow::Send = {
+        let act = act.clone();
+        Rc::new(move |e| act(RowAction::Edit(Target::Draft, e)))
+    };
+    let controls = openrow::controls(open, Target::Draft, None, &send);
+    controls.set_margin_bottom(2);
+    grid.attach(&controls, 2, 1, 1, 1);
+    grid.upcast()
+}
+
+fn expander_button(id: Uuid, has_children: bool, expanded: bool, act: &Act) -> gtk::Widget {
     if !has_children {
         let spacer = gtk::Box::new(gtk::Orientation::Horizontal, 0);
         spacer.set_size_request(24, -1);

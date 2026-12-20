@@ -179,6 +179,10 @@ impl TagField {
                 color_dot(color.as_deref()),
                 glib::markup_escape_text(name)
             ));
+            // A long name is cut, so it never widens the inspector.
+            l.set_ellipsize(gtk::pango::EllipsizeMode::End);
+            l.set_max_width_chars(28);
+            l.set_tooltip_text(Some(name));
             chip.append(&l);
             let x = gtk::Button::from_icon_name("window-close-symbolic");
             x.add_css_class("flat");

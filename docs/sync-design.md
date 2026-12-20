@@ -1,6 +1,6 @@
 # FocusFlow sync design
 
-Status: **draft, agreed in discussion on 2026-12-18**. Nothing is implemented yet.
+Status: **agreed in discussion on 2026-12-18**. The engine, the local folder backend and the Dropbox backend are implemented; attachments are not.
 
 FocusFlow is a local-first task manager (Rust core; GTK for Linux, then
 Android; Windows/macOS later). This document defines how devices share data.
@@ -50,7 +50,7 @@ Implemented in `crates/sync` (`backend.rs`; `LocalFolder` is phase 1).
 | Phase | Backend | Notes |
 |---|---|---|
 | 1 (now) | **Local folder** | Any folder the user picks. On Linux the intended one is `~/Dropbox/Apps/DigitalkuFocusFlow/`, synced by the Dropbox desktop client. Syncthing or Nextcloud folders work the same way. Android has no Dropbox desktop client: test there with Syncthing, or run Android local-only until phase 2. |
-| 2 | **Dropbox API** | Dropbox app `DigitalkuFocusFlow` is already registered (App folder access). Desktop and Android use OAuth 2 **PKCE** with a refresh token; no app secret is shipped in the app. Same file layout, so data written in phase 1 is read as is. |
+| 2 | **Dropbox API** | Dropbox app `DigitalkuFocusFlow` is already registered (App folder access). Desktop and Android use OAuth 2 **PKCE** with a refresh token; no app secret is shipped in the app. Same file layout, so data written in phase 1 is read as is. Implemented in `crates/sync` (`dropbox.rs`, `mirror.rs`): the engine runs on a local copy of the app folder; a pull brings the copy up to date by `list_folder` cursor and content hash, and a push sends the files the engine wrote, moved or deleted, kept on disk until sent. |
 | 3 (maybe) | **Own sync server** | Starts as a file store with the same layout (WebDAV-like), can later accept item-level changes directly. |
 
 The local folder backend must write atomically: write to a temporary name in

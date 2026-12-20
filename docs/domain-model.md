@@ -175,7 +175,7 @@ Removing a tag sets `deleted: true`; adding it again clears it.
 | `group_by` | enum | none, project, folder, tag, start, due, energy, flagged. |
 | `sort_by` | list | e.g. `[due asc, order]`. |
 | `scope` | folder/project/tag ids | Optional: limit to part of the database. |
-| `view_defaults` | object | Default state of the view toggles: show deferred, show completed, show waiting. All off unless set. |
+| `view_defaults` | object | Default view options: deferred (hide / soon / all), completed (hide / recent / all), waiting (hide / show / only). Soon, recent and show unless set. |
 
 Built-in perspectives are code, not stored rows, and their rules are fixed,
 so an app update can still correct them. The user can hide or reorder them,
@@ -183,15 +183,31 @@ change their `view_defaults` (settings), and **duplicate** one into a custom
 perspective whose rules can then be edited freely. Custom perspectives are
 stored and synced.
 
-**View toggles and quick filter.** Deferred, completed and waiting tasks are
-**hidden by default** in every list perspective. Toolbar toggles ("show
-deferred", "show completed", "show waiting") start from the perspective's
-`view_defaults`; shown deferred tasks are dimmed, shown waiting tasks carry a
-waiting badge. Hiding a task hides its whole subtree. On top of the
+**View options and quick filter.** A list perspective starts by showing
+deferred tasks that start **soon**, tasks completed or dropped **recently**,
+and waiting tasks; older and later ones are hidden. The view options start
+from the perspective's `view_defaults`, and each has three choices:
+
+- **Completed and dropped**: Hide, **Recent** (completed or dropped today or
+  in the 6 days before; a task whose parent was completed or dropped follows
+  the parent's date), All.
+- **Deferred**: Hide, **Soon** (starting within the next 7 days), All.
+- **Waiting**: Hide, Show, **Only** (only waiting tasks, each with its
+  subtree and the rows above it as context).
+
+Shown deferred tasks are dimmed, shown waiting tasks carry a waiting badge.
+Hiding a task hides its whole subtree. A change to the options is kept for
+that perspective (device state, like the quick filter) until changed again. On top of the
 perspective's rules sits a **quick filter**: tags (match any) and energy
 (all / not set / low / medium / high). The quick filter and **Focus** (narrowing everything
 to one folder or project) stay set while the user switches perspectives, until
-cleared. Both are device state, not synced.
+cleared. Both are device state, not synced, and kept across restarts.
+
+**Focus** keeps the tasks of the focused project, or of every project in the
+focused folder and the folders inside it, each with its subtree, and the rows
+above them as context. Inbox items are in no project, so the Inbox perspective
+is not narrowed by Focus; search and Recently deleted are not either. While
+focused on a project, a task added outside the Inbox goes into that project.
 
 ### 3.7 Settings
 
@@ -471,3 +487,8 @@ fit the old data.
 
 Every imported item gets a new UUIDv7. The import is one local change set, so
 on a synced device it syncs out like any other edit.
+
+In the Linux app this is Restore → From FocusFlow Laravel, and it works like
+restoring a backup: what FocusFlow holds becomes the export's data, and tasks
+not in it go to Recently deleted. It is temporary and is removed once the old
+data has moved over (`crates/store/src/laravel.rs`).

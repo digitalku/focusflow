@@ -7,6 +7,9 @@ rust-version.workspace = true
 license.workspace = true
 
 [dependencies]
+base64.workspace = true
+getrandom.workspace = true
+ureq.workspace = true
 chrono.workspace = true
 focusflow-core.workspace = true
 focusflow-store.workspace = true
