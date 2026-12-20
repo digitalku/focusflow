@@ -1,0 +1,45 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>com.digitalku.focusflow</id>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>LicenseRef-proprietary</project_license>
+  <name>FocusFlow</name>
+  <summary>Plan and do your tasks, local first</summary>
+  <developer id="com.digitalku">
+    <name>Digitalku</name>
+  </developer>
+  <description>
+    <p>
+      A task manager for GNOME, built around projects, tags and review. Your
+      tasks live on your computer and work without a connection; sync keeps
+      your devices in step.
+    </p>
+    <ul>
+      <li>Inbox, Projects, Forecast, Flagged, No Date, Review and Completed perspectives</li>
+      <li>Folders and projects, parallel or sequential, with actions nested inside actions</li>
+      <li>Defer and due dates, repeating tasks, flags and waiting</li>
+      <li>Tags with colors, a quick filter that narrows every perspective, and default tags per project</li>
+      <li>Select several tasks to edit, move or complete them together</li>
+      <li>Sync through Dropbox, or through any folder another tool keeps in sync</li>
+      <li>Back up to a file and restore from it; deleted tasks can be brought back</li>
+    </ul>
+  </description>
+  <launchable type="desktop-id">com.digitalku.focusflow.desktop</launchable>
+  <url type="homepage">https://github.com/digitalku/focusflow</url>
+  <url type="vcs-browser">https://github.com/digitalku/focusflow</url>
+  <content_rating type="oars-1.1"/>
+  <requires>
+    <display_length compare="ge">360</display_length>
+  </requires>
+  <supports>
+    <control>keyboard</control>
+    <control>pointing</control>
+  </supports>
+  <releases>
+    <release version="0.1.0" date="2026-12-20">
+      <description>
+        <p>The first version: perspectives, projects and tags, sync through Dropbox or a folder, and backup and restore.</p>
+      </description>
+    </release>
+  </releases>
+</component>
