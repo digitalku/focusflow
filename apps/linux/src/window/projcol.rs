@@ -108,7 +108,7 @@ impl App {
             return;
         }
         self.project_scope.set(scope);
-        self.just_completed.borrow_mut().clear();
+        self.kept_in_view.borrow_mut().clear();
         self.refresh();
         if self.ui.list_store.n_items() > 0 {
             self.ui

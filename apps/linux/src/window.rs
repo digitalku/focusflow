@@ -183,9 +183,9 @@ pub struct App {
     focus: Cell<Option<Focus>>,
     search: RefCell<String>,
     collapsed: RefCell<HashSet<Uuid>>,
-    /// Tasks checked off in the current view: they stay listed, checked,
-    /// until the user goes to another view.
-    just_completed: RefCell<HashSet<Uuid>>,
+    /// Tasks checked off or given other dates in the current view: they
+    /// stay listed until the user goes to another view.
+    kept_in_view: RefCell<HashSet<Uuid>>,
     rows: RefCell<Vec<RowData>>,
     /// Scrolling while a row is dragged near an edge: pixels per tick, and
     /// whether the tick runs.
@@ -255,7 +255,7 @@ impl App {
             focus: Cell::new(focus),
             search: RefCell::new(String::new()),
             collapsed: RefCell::new(HashSet::new()),
-            just_completed: RefCell::new(HashSet::new()),
+            kept_in_view: RefCell::new(HashSet::new()),
             rows: RefCell::new(Vec::new()),
             scroll_speed: Cell::new(0.0),
             scrolling: Cell::new(false),
@@ -325,8 +325,24 @@ impl App {
         }
     }
 
+    /// Edit one task. One given other dates stays in the list until the
+    /// user leaves the view, even if its dates no longer fit it.
     pub fn edit_task(self: &Rc<Self>, id: Uuid, edit: impl FnOnce(&mut Task)) {
-        self.act(|m| m.edit_task(id, edit));
+        let dates = |m: &Model| m.snap.task(id).map(|t| (t.start_date, t.due_date));
+        self.act(|m| {
+            let before = dates(m);
+            let edited = m.edit_task(id, edit);
+            if dates(m) != before {
+                self.kept_in_view.borrow_mut().insert(id);
+            }
+            edited
+        });
+    }
+
+    /// Keep these tasks listed until the user leaves the view, whatever
+    /// the edit about to be made to them.
+    pub fn keep_in_view(&self, ids: impl IntoIterator<Item = Uuid>) {
+        self.kept_in_view.borrow_mut().extend(ids);
     }
 
     fn changed(self: &Rc<Self>) {
@@ -341,7 +357,7 @@ impl App {
                 self.act(|m| m.uncomplete(id));
             }
             Some(TaskStatus::Active) => {
-                self.just_completed.borrow_mut().insert(id);
+                self.kept_in_view.borrow_mut().insert(id);
                 if let Some(Outcome::NeedsConfirmation { remaining_children }) =
                     self.act(|m| m.complete(id, false))
                 {
@@ -643,7 +659,7 @@ impl App {
     /// A perspective as the list shows it: toggles, the quick filter,
     /// Focus, then the folder or project picked beside Projects.
     fn view_of(&self, m: &Model, p: Perspective) -> View {
-        let view = m.view_keeping(p, self.toggles_for(p), &self.just_completed.borrow());
+        let view = m.view_keeping(p, self.toggles_for(p), &self.kept_in_view.borrow());
         let mut view = m.narrow(view, &self.filter.borrow());
         if let Some(f) = self.focus_in(Nav::Perspective(p)) {
             view = m.focus(view, f);
@@ -776,7 +792,7 @@ impl App {
         }
         self.nav.set(nav);
         self.draft.take();
-        self.just_completed.borrow_mut().clear();
+        self.kept_in_view.borrow_mut().clear();
         fill_add_menu(&self.ui.add_menu, nav);
         // The inspector follows the list: close it when the selected item is
         // not in the new perspective.

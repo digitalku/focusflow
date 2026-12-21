@@ -315,6 +315,7 @@ impl Bulk {
         for start in [true, false] {
             let row = if start { &me.start } else { &me.due };
             let set = move |app: &Rc<App>, ids: Vec<Uuid>, d: Option<NaiveDate>| {
+                app.keep_in_view(ids.iter().copied());
                 app.act(|m| {
                     let own: Vec<Uuid> = ids.into_iter().filter(|&id| m.owns_dates(id)).collect();
                     m.edit_tasks(&own, |t| {

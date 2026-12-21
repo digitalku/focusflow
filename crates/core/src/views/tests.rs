@@ -634,3 +634,47 @@ fn tasks_just_checked_off_stay_listed_with_their_subtree() {
     // Without it, the view is as before.
     assert_eq!(show(&k, Perspective::Projects, NONE), ["P", "  Open"]);
 }
+
+#[test]
+fn tasks_just_given_other_dates_stay_listed() {
+    let mut k = Kit::new();
+    let later = k.action(None, "Now starts next month");
+    k.t(later).start_date = Some(d(2027, 1, 20));
+    let dated = k.action(None, "Now has a due date");
+    k.t(dated).due_date = Some(d(2026, 12, 18));
+    k.action(None, "Untouched");
+
+    let computed = compute(
+        &k.snap,
+        &Context {
+            today: today(),
+            due_soon_days: 2,
+        },
+    );
+    let index = TreeIndex::build(&k.snap);
+    let kept = HashSet::from([later, dated]);
+    let ctx = Ctx::new(&k.snap, &computed, &index, today()).keeping(&kept);
+    let shown = |p| render(&k.snap, &build(&ctx, p, NONE));
+
+    // Deferred past what the toggles show.
+    assert_eq!(
+        shown(Perspective::Inbox),
+        ["Now starts next month", "Now has a due date", "Untouched"]
+    );
+    // No longer without a date.
+    assert_eq!(
+        shown(Perspective::NoDate),
+        ["Now starts next month", "Now has a due date", "Untouched"]
+    );
+    // Moved to Upcoming although deferred tasks are hidden.
+    assert_eq!(
+        shown(Perspective::Forecast),
+        [
+            "# Today",
+            "Now has a due date",
+            "# Upcoming",
+            "Now starts next month"
+        ]
+    );
+    assert_eq!(show(&k, Perspective::NoDate, NONE), ["Untouched"]);
+}

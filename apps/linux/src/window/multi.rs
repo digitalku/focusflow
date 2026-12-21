@@ -273,7 +273,7 @@ impl App {
         };
         let to = if all { BulkStatus::Active } else { want };
         if to == BulkStatus::Completed {
-            self.just_completed.borrow_mut().extend(ids.iter().copied());
+            self.keep_in_view(ids.iter().copied());
         }
         self.set_status_of(ids, to);
     }

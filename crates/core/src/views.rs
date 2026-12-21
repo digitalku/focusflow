@@ -208,8 +208,9 @@ pub struct Ctx<'a> {
     pub computed: &'a Computed,
     pub index: &'a TreeIndex,
     pub today: NaiveDate,
-    /// Tasks that stay listed whatever their status, with their subtrees:
-    /// those just checked off, until the user leaves the view.
+    /// Tasks that stay listed whatever their status or dates, with their
+    /// subtrees: those just checked off or given other dates, until the user
+    /// leaves the view.
     kept: Option<&'a HashSet<Uuid>>,
 }
 
@@ -652,8 +653,8 @@ fn build_all(ctx: &Ctx<'_>, p: Perspective, toggles: Toggles) -> View {
             let matches = ctx.sorted_matches(toggles, |t, s| {
                 !t.is_project()
                     && ctx.remaining(t.id, s)
-                    && s.effective_start.is_none()
-                    && s.effective_due.is_none()
+                    && ((s.effective_start.is_none() && s.effective_due.is_none())
+                        || ctx.is_kept(t.id))
             });
             single(ctx.forest(&matches, toggles))
         }
@@ -716,7 +717,7 @@ fn build_all(ctx: &Ctx<'_>, p: Perspective, toggles: Toggles) -> View {
                         DeferredShow::Soon => ctx.starts_soon(s),
                         DeferredShow::All => true,
                     };
-                    if !shown {
+                    if !shown && !ctx.is_kept(t.id) {
                         continue;
                     }
                 }
