@@ -530,11 +530,13 @@ fn task_widget(t: &TaskRow, act: &Act, item: &gtk::ListItem, gate: &OpenGate) ->
         title.add_css_class("heading");
     }
     if t.completed || t.dropped {
-        title.add_css_class("ff-done");
-    } else if t.dim {
-        title.add_css_class("dim-label");
+        text.append(&struck(&title));
+    } else {
+        if t.dim {
+            title.add_css_class("dim-label");
+        }
+        text.append(&title);
     }
-    text.append(&title);
     // What the open row shows itself hides from the title line then.
     let mut closed_only: Vec<gtk::Widget> = Vec::new();
     if t.has_note {
@@ -725,6 +727,21 @@ fn expander_button(id: Uuid, has_children: bool, expanded: bool, act: &Act) -> g
     let act = act.clone();
     b.connect_clicked(move |_| act(RowAction::Expand(id)));
     b.upcast()
+}
+
+/// A completed or dropped title, faded and struck through. Pango's own line
+/// is a hairline, and GTK's CSS cannot make it thicker, so the line is drawn
+/// over the title, as wide as its text.
+fn struck(title: &gtk::Label) -> gtk::Overlay {
+    let line = gtk::Box::builder()
+        .valign(gtk::Align::Center)
+        .can_target(false)
+        .build();
+    line.add_css_class("ff-strike");
+    let over = gtk::Overlay::builder().child(title).build();
+    over.add_overlay(&line);
+    over.add_css_class("ff-done");
+    over
 }
 
 #[cfg(test)]

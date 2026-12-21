@@ -5,9 +5,14 @@
 //! Escape, or leaving the row, closes it, and text left in it is kept.
 //! The row is open: start and due dates, repeat, project and flag can be
 //! set before the task is added.
+//!
+//! Next to a selected task, the new task goes in that task's project (in
+//! every view, not only the outline ones) and starts with its start and due
+//! dates; the rows Enter opens after it keep them.
 
 use std::rc::Rc;
 
+use chrono::NaiveDate;
 use focusflow_core::ids::new_id;
 use focusflow_core::views::Item;
 use gtk::glib;
@@ -30,6 +35,9 @@ pub(super) struct Draft {
     depth: u32,
     /// What is typed so far, kept when the list redraws the row.
     text: String,
+    /// Start and due taken from the selected task; the next row (after
+    /// Enter) starts with them too.
+    dates: (Option<NaiveDate>, Option<NaiveDate>),
 }
 
 /// How deep a row is drawn; `None` for rows outside the outline.
@@ -85,12 +93,20 @@ impl App {
         let mut draft = Draft {
             new: NewTask {
                 flagged,
-                tags,
+                tags: tags.clone(),
                 ..NewTask::new(place)
             },
             below: None,
             depth: 0,
             text: String::new(),
+            dates: (None, None),
+        };
+        // Same flag and tags as the view gives, wherever the task goes.
+        let new = |place: Place, after: Option<uuid::Uuid>| NewTask {
+            after,
+            flagged,
+            tags: tags.clone(),
+            ..NewTask::new(place)
         };
         let selected = {
             let rows = self.rows.borrow();
@@ -99,31 +115,42 @@ impl App {
         };
         let outline = self.can_drag();
         match selected {
-            Some((Item::Task(id), depth)) if outline => {
+            Some((Item::Task(id), depth)) => {
                 let m = self.model.borrow();
                 let Some(t) = m.snap.task(id) else {
                     return draft;
                 };
+                draft.below = Some(Item::Task(id));
+                draft.depth = depth;
                 if t.is_project() {
                     // A project: its last action.
-                    draft.new = NewTask::new(Place::Under(id));
-                    draft.depth = depth + 1;
-                } else {
-                    draft.new = NewTask {
-                        after: Some(id),
-                        ..NewTask::new(t.parent_id.map_or(Place::Inbox, Place::Under))
-                    };
-                    draft.depth = depth;
+                    draft.new = new(Place::Under(id), None);
+                    if outline {
+                        draft.depth = depth + 1;
+                    }
+                    return draft;
                 }
-                draft.below = Some(Item::Task(id));
+                // Its dates are its top-level action's (an action inside
+                // another follows it).
+                let state = m.computed.get(id);
+                let top = state.and_then(|s| s.top_level_id).unwrap_or(id);
+                if let Some(top) = m.snap.task(top) {
+                    draft.dates = (top.start_date, top.due_date);
+                }
+                draft.new = if outline {
+                    // Right under it, at its level.
+                    new(t.parent_id.map_or(Place::Inbox, Place::Under), Some(id))
+                } else {
+                    // Its project (or the Inbox), right after its action.
+                    let project = state.and_then(|s| s.project_id);
+                    new(project.map_or(Place::Inbox, Place::Under), Some(top))
+                };
+                draft.new.start = draft.dates.0;
+                draft.new.due = draft.dates.1;
             }
             Some((item @ Item::Tag(_), depth)) => {
                 draft.below = Some(item);
                 draft.depth = depth + 1;
-            }
-            Some((item @ Item::Task(_), depth)) => {
-                draft.below = Some(item);
-                draft.depth = depth;
             }
             _ => {
                 // Nothing selected: last in the project the view adds to,
@@ -163,6 +190,7 @@ impl App {
             below: Some(Item::Task(parent)),
             depth: depth + 1,
             text: String::new(),
+            dates: (None, None),
         })
     }
 
@@ -315,13 +343,14 @@ impl App {
         // The next row goes under the new task, so point there before the
         // list redraws: then only the new task's row is put in. Outside the
         // outline views the row stays where it is.
-        // Same place, flag and tags; its own dates and repeat start empty.
+        // Same place, flag and tags, and the dates taken from the selected
+        // task; dates set in this row and repeat start empty again.
         let next = Draft {
             new: NewTask {
                 id: new_id(),
                 after: Some(d.new.id),
-                start: None,
-                due: None,
+                start: d.dates.0,
+                due: d.dates.1,
                 repeat: None,
                 ..d.new.clone()
             },
@@ -364,6 +393,8 @@ impl App {
             };
             d.new = NewTask {
                 id: d.new.id,
+                start: d.new.start,
+                due: d.new.due,
                 ..NewTask::new(Place::Under(above))
             };
             d.below = Some(Item::Task(above));
@@ -383,6 +414,8 @@ impl App {
             d.new = NewTask {
                 id: d.new.id,
                 after: Some(parent),
+                start: d.new.start,
+                due: d.new.due,
                 ..NewTask::new(p.parent_id.map_or(Place::Inbox, Place::Under))
             };
             d.below = Some(Item::Task(parent));

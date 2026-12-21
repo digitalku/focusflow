@@ -32,7 +32,8 @@ const CSS: &str = r#"
 .ff-waiting { color: var(--accent-color); background: alpha(var(--accent-color), 0.12); }
 .ff-muted { opacity: 0.75; }
 .ff-flag { color: var(--warning-color); }
-.ff-done { text-decoration: line-through; opacity: 0.55; }
+.ff-done { opacity: 0.55; }
+.ff-strike { min-height: 2px; margin-top: 2px; background-color: currentColor; border-radius: 1px; }
 .ff-section { opacity: 0.8; }
 .ff-expander { min-width: 24px; min-height: 24px; padding: 0; }
 .ff-note { font-size: 0.95em; }

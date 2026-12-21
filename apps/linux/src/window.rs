@@ -4,7 +4,7 @@
 
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
-use std::rc::Rc;
+use std::rc::{Rc, Weak};
 use std::time::{Duration, Instant};
 
 use adw::prelude::*;
@@ -37,14 +37,18 @@ mod dropbox;
 mod laravel; // temporary: see window/laravel.rs
 mod multi;
 mod projcol;
+mod quick;
 mod rowctl;
 
-/// After a local change, wait this long for more before syncing.
-const SYNC_AFTER_CHANGE: Duration = Duration::from_secs(3);
-/// Sync this often while the app runs.
-const SYNC_EVERY: Duration = Duration::from_secs(60);
+/// After a local change, sync this long later; changes made meanwhile go
+/// along in the same sync. Closing the window syncs at once.
+const SYNC_AFTER_CHANGE: Duration = Duration::from_secs(60);
+/// Sync when the last one is this old, while the app runs.
+const SYNC_EVERY: Duration = Duration::from_secs(5 * 60);
+/// How often to check whether [`SYNC_EVERY`] has passed.
+const SYNC_CHECK: Duration = Duration::from_secs(30);
 /// When the window comes back to the front, sync if the last one is older.
-const SYNC_ON_FOCUS_AFTER: Duration = Duration::from_secs(15);
+const SYNC_ON_FOCUS_AFTER: Duration = Duration::from_secs(5 * 60);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Nav {
@@ -187,8 +191,17 @@ pub struct App {
     /// True while the list is being rebuilt (selection signals are ours).
     refreshing: Cell<bool>,
     sync_soon: RefCell<Option<glib::SourceId>>,
+    /// When the scheduled sync runs.
+    sync_due: Cell<Option<Instant>>,
     last_sync: Cell<Option<Instant>>,
+    /// When the last sync succeeded, for the sync settings.
+    synced_at: Cell<Option<chrono::DateTime<chrono::Local>>>,
+    /// Redraws the open sync settings.
+    prefs_refresh: RefCell<Option<Weak<dyn Fn()>>>,
     last_sync_error: RefCell<Option<String>>,
+    /// Dropbox needs signing in again: the keyring has no sign-in, or
+    /// Dropbox refused it.
+    sign_in_lost: Cell<bool>,
     asking_choice: Cell<bool>,
     /// A Dropbox sync is running on a worker thread.
     syncing: Cell<bool>,
@@ -244,8 +257,12 @@ impl App {
             scrolling: Cell::new(false),
             refreshing: Cell::new(false),
             sync_soon: RefCell::new(None),
+            sync_due: Cell::new(None),
             last_sync: Cell::new(None),
+            synced_at: Cell::new(None),
+            prefs_refresh: RefCell::new(None),
             last_sync_error: RefCell::new(None),
+            sign_in_lost: Cell::new(false),
             asking_choice: Cell::new(false),
             syncing: Cell::new(false),
             sync_again: Cell::new(false),
@@ -1316,8 +1333,13 @@ impl App {
     // -----------------------------------------------------------------------
     // Sync
 
+    /// Sync `after` from now, unless a sync is already scheduled sooner.
     fn schedule_sync(self: &Rc<Self>, after: Duration) {
         if !self.sync.borrow().is_on() {
+            return;
+        }
+        let due = Instant::now() + after;
+        if self.sync_soon.borrow().is_some() && self.sync_due.get().is_some_and(|d| d <= due) {
             return;
         }
         if let Some(old) = self.sync_soon.borrow_mut().take() {
@@ -1327,10 +1349,12 @@ impl App {
         let id = glib::timeout_add_local_once(after, move || {
             if let Some(me) = weak.upgrade() {
                 me.sync_soon.borrow_mut().take();
+                me.sync_due.set(None);
                 me.sync_now();
             }
         });
         *self.sync_soon.borrow_mut() = Some(id);
+        self.sync_due.set(Some(due));
     }
 
     pub fn sync_now(self: &Rc<Self>) {
@@ -1349,6 +1373,11 @@ impl App {
         // Dropbox sync starts once the keyring has handed the sign-in over.
         if self.sync.borrow().waiting_for_sign_in() {
             return;
+        }
+        // This sync takes along what a scheduled one would have.
+        if let Some(old) = self.sync_soon.borrow_mut().take() {
+            old.remove();
+            self.sync_due.set(None);
         }
         self.sync_round(None);
     }
@@ -1422,6 +1451,8 @@ impl App {
         match result {
             Ok(None) => {}
             Ok(Some(SyncOutcome::Synced(report))) => {
+                self.synced_at.set(Some(chrono::Local::now()));
+                self.sign_in_lost.set(false);
                 self.last_sync_error.replace(None);
                 self.ui.banner.set_revealed(false);
                 for (device, why) in &report.skipped_devices {
@@ -1440,14 +1471,17 @@ impl App {
                 self.ui.banner.set_title(
                     "The sync folder has data from a newer FocusFlow. Update this app to keep syncing.",
                 );
+                self.ui.banner.set_button_label(None);
                 self.ui.banner.set_revealed(true);
             }
             Err(e) if e.needs_sign_in() => {
+                self.sign_in_lost.set(true);
                 self.last_sync_error
                     .replace(Some("Dropbox needs you to sign in again".into()));
                 self.ui
                     .banner
-                    .set_title("Dropbox needs you to sign in again (Preferences → Sync).");
+                    .set_title("Dropbox needs you to sign in again to keep syncing.");
+                self.ui.banner.set_button_label(Some("Sign In Again…"));
                 self.ui.banner.set_revealed(true);
             }
             Err(e) => {
@@ -1551,12 +1585,62 @@ impl App {
         dialog.present(Some(&self.ui.window));
     }
 
+    /// When this device last synced, in words: this session's last good
+    /// sync, else what its `device.json` in the sync root says.
+    fn last_synced_text(&self) -> String {
+        let at = self.synced_at.get().or_else(|| {
+            let own = self.model.borrow().store().device_id();
+            let devices = self.sync.borrow().devices().ok()?;
+            let hlc = devices
+                .into_iter()
+                .find(|d| d.device_id == own)?
+                .last_sync_hlc?;
+            chrono::DateTime::from_timestamp_millis(hlc.ms as i64)
+                .map(|t| t.with_timezone(&chrono::Local))
+        });
+        let Some(at) = at else {
+            return "Never".into();
+        };
+        if at.date_naive() == chrono::Local::now().date_naive() {
+            format!("Today at {}", at.format("%H:%M"))
+        } else {
+            at.format("%-d %b %Y, %H:%M").to_string()
+        }
+    }
+
+    /// The sync state in words, for the sync settings.
+    fn sync_status_text(&self) -> String {
+        if !self.sync.borrow().is_on() {
+            return "Sync is off".into();
+        }
+        if self.syncing.get() {
+            return "Syncing…".into();
+        }
+        if self.sign_in_lost.get() {
+            return format!(
+                "Sign in to Dropbox again (last good sync: {})",
+                self.last_synced_text()
+            );
+        }
+        if self.sync.borrow().waiting_for_sign_in() {
+            return "Waiting for the Dropbox sign-in".into();
+        }
+        let last = self.last_synced_text();
+        match self.last_sync_error.borrow().as_ref() {
+            Some(e) => format!("Failed: {e} (last good sync: {last})"),
+            None => last,
+        }
+    }
+
     fn update_sync_button(&self) {
+        if let Some(fill) = self.prefs_refresh.borrow().as_ref().and_then(Weak::upgrade) {
+            fill();
+        }
         let sync = self.sync.borrow();
         let b = &self.ui.sync_button;
         if !sync.is_on() {
             b.set_tooltip_text(Some(
-                "Sync is off. Connect Dropbox or set a sync folder in Preferences.",
+                "Sync is off. Click to connect Dropbox or set a sync folder.",
             ));
             b.remove_css_class("error");
             b.add_css_class("dim-label");
@@ -1567,15 +1651,19 @@ impl App {
             b.set_tooltip_text(Some("Syncing…"));
             return;
         }
+        let target = sync.describe(&self.model.borrow());
+        drop(sync);
         if let Some(e) = self.last_sync_error.borrow().as_ref() {
             b.add_css_class("error");
-            b.set_tooltip_text(Some(&format!("Sync failed: {e}")));
+            b.set_tooltip_text(Some(&format!(
+                "Sync with {target} failed: {e}. Click for sync settings"
+            )));
         } else {
             b.remove_css_class("error");
-            let when = chrono::Local::now().format("%H:%M");
-            let target = sync.describe(&self.model.borrow());
+            let last = self.last_synced_text();
             b.set_tooltip_text(Some(&format!(
-                "Synced at {when} with {target}. Sync now (Ctrl+R)"
+                "Syncing with {target}. Last sync: {last}. Click for sync settings; \
+                 Ctrl+R syncs now"
             )));
         }
     }
@@ -1591,6 +1679,19 @@ impl App {
             .icon_name("mail-send-receive-symbolic")
             .build();
 
+        let status = adw::PreferencesGroup::builder().title("Status").build();
+        let where_row = adw::ActionRow::builder().title("Syncing with").build();
+        where_row.set_subtitle_selectable(true);
+        let last_row = adw::ActionRow::builder().title("Last sync").build();
+        let sync_now = gtk::Button::builder()
+            .label("Sync Now")
+            .valign(gtk::Align::Center)
+            .build();
+        last_row.add_suffix(&sync_now);
+        status.add(&where_row);
+        status.add(&last_row);
+        page.add(&status);
+
         let cloud = adw::PreferencesGroup::builder()
             .title("Dropbox")
             .description(
@@ -1599,6 +1700,12 @@ impl App {
             )
             .build();
         let dropbox_row = adw::ActionRow::builder().title("Dropbox").build();
+        let sign_in_button = gtk::Button::builder()
+            .label("Sign In Again…")
+            .valign(gtk::Align::Center)
+            .build();
+        sign_in_button.add_css_class("suggested-action");
+        dropbox_row.add_suffix(&sign_in_button);
         let dropbox_button = gtk::Button::builder().valign(gtk::Align::Center).build();
         dropbox_row.add_suffix(&dropbox_button);
         cloud.add(&dropbox_row);
@@ -1669,14 +1776,31 @@ impl App {
             let devices = devices.clone();
             let dropbox_row = dropbox_row.clone();
             let dropbox_button = dropbox_button.clone();
+            let sign_in_button = sign_in_button.clone();
+            let where_row = where_row.clone();
+            let last_row = last_row.clone();
+            let sync_now = sync_now.clone();
             let shown: Rc<RefCell<Vec<adw::ActionRow>>> = Rc::default();
             move || {
                 let Some(me) = me.upgrade() else { return };
+                last_row.set_subtitle(&glib::markup_escape_text(&me.sync_status_text()));
                 let sync = me.sync.borrow();
+                where_row.set_subtitle(&glib::markup_escape_text(&if sync.is_on() {
+                    sync.describe(&me.model.borrow())
+                } else {
+                    "Nothing: connect Dropbox or choose a sync folder below".into()
+                }));
+                sync_now.set_visible(sync.is_on());
+                sync_now.set_sensitive(!me.syncing.get() && !sync.waiting_for_sign_in());
+                let lost = sync.is_dropbox() && me.sign_in_lost.get();
+                sign_in_button.set_visible(lost);
                 if sync.is_dropbox() {
-                    let who = sync
+                    let mut who = sync
                         .dropbox_account(&me.model.borrow())
                         .unwrap_or_else(|| "Connected".into());
+                    if lost {
+                        who.push_str(" · sign-in needed");
+                    }
                     dropbox_row.set_subtitle(&glib::markup_escape_text(&who));
                     dropbox_button.set_label("Disconnect");
                     dropbox_button.remove_css_class("suggested-action");
@@ -1727,14 +1851,32 @@ impl App {
                 }
             }
         };
-        let fill = Rc::new(fill);
+        let fill: Rc<dyn Fn()> = Rc::new(fill);
         fill();
+        self.prefs_refresh.replace(Some(Rc::downgrade(&fill)));
+        {
+            let me = Rc::downgrade(self);
+            dialog.connect_closed(move |_| {
+                if let Some(me) = me.upgrade() {
+                    me.prefs_refresh.replace(None);
+                }
+            });
+        }
+        {
+            let me = self.clone();
+            sync_now.connect_clicked(move |_| me.sync_now());
+        }
+        {
+            let me = self.clone();
+            let fill = fill.clone();
+            sign_in_button.connect_clicked(move |_| me.connect_dropbox(fill.clone()));
+        }
 
         {
             let me = self.clone();
             let fill = fill.clone();
             dropbox_button.connect_clicked(move |_| {
-                let after: Rc<dyn Fn()> = fill.clone();
+                let after = fill.clone();
                 if me.sync.borrow().is_dropbox() {
                     me.disconnect_dropbox(after);
                 } else {
@@ -1810,7 +1952,14 @@ impl App {
 
     fn show_shortcuts(&self) {
         let rows = [
-            ("n", "New task under the selected one"),
+            (
+                "n",
+                "New action under the selected one, in its project and with its dates",
+            ),
+            (
+                "Ctrl+N",
+                "Quick Entry: a new task in the Inbox or a project",
+            ),
             ("/", "Search"),
             ("j / k", "Next / previous item"),
             ("x or Space", "Complete or mark incomplete"),
@@ -2064,10 +2213,16 @@ fn build_ui(app: &adw::Application) -> Ui {
 
     let add_menu = gio::Menu::new();
     fill_add_menu(&add_menu, Nav::Perspective(Perspective::Inbox));
+    let quick_button = gtk::Button::builder()
+        .icon_name("ff-quick-entry-symbolic")
+        .tooltip_text("Quick Entry: a new task, in the Inbox or a project (Ctrl+N)")
+        .action_name("win.quick-entry")
+        .build();
+    header.pack_start(&quick_button);
     let add_button = adw::SplitButton::builder()
         .icon_name("list-add-symbolic")
         .menu_model(&add_menu)
-        .tooltip_text("New task (n)")
+        .tooltip_text("New action under the selected one, in its project and with its dates (n)")
         .action_name("win.new-task")
         .build();
     header.pack_start(&add_button);
@@ -2162,7 +2317,6 @@ fn build_ui(app: &adw::Application) -> Ui {
         .build();
     let sync_button = gtk::Button::builder()
         .icon_name("mail-send-receive-symbolic")
-        .action_name("win.sync")
         .build();
     let inspector_button = gtk::ToggleButton::builder()
         .icon_name("sidebar-show-right-symbolic")
@@ -2374,6 +2528,26 @@ type AppAction = Box<dyn Fn(&Rc<App>)>;
 fn connect(app: &Rc<App>) {
     let ui = &app.ui;
 
+    {
+        let weak = Rc::downgrade(app);
+        ui.banner.connect_button_clicked(move |_| {
+            if let Some(me) = weak.upgrade()
+                && me.sign_in_lost.get()
+            {
+                me.connect_dropbox(Rc::new(|| {}));
+            }
+        });
+    }
+
+    {
+        let weak = Rc::downgrade(app);
+        ui.sync_button.connect_clicked(move |_| {
+            if let Some(me) = weak.upgrade() {
+                me.show_preferences();
+            }
+        });
+    }
+
     // Rows
     let factory = gtk::SignalListItemFactory::new();
     {
@@ -2528,8 +2702,9 @@ fn connect(app: &Rc<App>) {
     }
 
     // Window actions
-    let actions: [(&str, AppAction); 15] = [
+    let actions: [(&str, AppAction); 16] = [
         ("new-task", Box::new(|me| me.start_draft(false))),
+        ("quick-entry", Box::new(|me| me.quick_entry())),
         ("new-project", Box::new(|me| me.new_project())),
         ("new-folder", Box::new(|me| me.new_folder())),
         ("new-tag", Box::new(|me| me.new_tag())),
@@ -2596,6 +2771,7 @@ fn connect(app: &Rc<App>) {
     gapp.set_accels_for_action("app.shortcuts", &["<Control>question"]);
     gapp.set_accels_for_action("win.sync", &["<Control>r"]);
     gapp.set_accels_for_action("win.new-project", &["<Control><Shift>n"]);
+    gapp.set_accels_for_action("win.quick-entry", &["<Control>n"]);
     gapp.set_accels_for_action("win.focus", &["<Control><Shift>f"]);
     gapp.set_accels_for_action("win.indent", &["<Control>bracketright"]);
     gapp.set_accels_for_action("win.outdent", &["<Control>bracketleft"]);
@@ -2699,9 +2875,12 @@ fn connect(app: &Rc<App>) {
     // Sync triggers: a timer, the window coming to the front, closing.
     {
         let weak = Rc::downgrade(app);
-        glib::timeout_add_local(SYNC_EVERY, move || match weak.upgrade() {
+        glib::timeout_add_local(SYNC_CHECK, move || match weak.upgrade() {
             Some(me) => {
-                me.sync_now();
+                let due = me.last_sync.get().is_none_or(|t| t.elapsed() >= SYNC_EVERY);
+                if due {
+                    me.sync_now();
+                }
                 glib::ControlFlow::Continue
             }
             None => glib::ControlFlow::Break,

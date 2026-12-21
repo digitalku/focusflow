@@ -3,7 +3,7 @@
 
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use adw::prelude::*;
 use chrono::NaiveDate;
@@ -69,17 +69,21 @@ type TaskHandler = Rc<dyn Fn(&Rc<App>, Uuid)>;
 /// The color a tag without one shows in the color button.
 const NO_COLOR: &str = "#9ca3af";
 
+/// Titles and names save this long after the last key.
 const TEXT_DELAY: Duration = Duration::from_millis(500);
+/// A note saves this long after its first unsaved change, or when the cursor
+/// leaves it, whichever comes first.
+const NOTE_DELAY: Duration = Duration::from_secs(60);
 
 pub struct DateRow {
-    row: adw::ActionRow,
-    calendar: gtk::Calendar,
-    menu: gtk::MenuButton,
-    clear: gtk::Button,
+    pub(crate) row: adw::ActionRow,
+    pub(crate) calendar: gtk::Calendar,
+    pub(crate) menu: gtk::MenuButton,
+    pub(crate) clear: gtk::Button,
 }
 
 impl DateRow {
-    fn new(title: &str) -> Self {
+    pub(crate) fn new(title: &str) -> Self {
         let row = adw::ActionRow::builder().title(title).build();
         let calendar = gtk::Calendar::new();
         let popover = gtk::Popover::builder().child(&calendar).build();
@@ -106,7 +110,7 @@ impl DateRow {
         }
     }
 
-    fn show(&self, date: Option<NaiveDate>, today: NaiveDate, follows: Option<&str>) {
+    pub(crate) fn show(&self, date: Option<NaiveDate>, today: NaiveDate, follows: Option<&str>) {
         let text = match (date, follows) {
             (Some(d), _) => short_date(d, today),
             (None, _) => "None".into(),
@@ -271,6 +275,8 @@ pub struct Inspector {
     /// the latest.
     text_gen: Cell<u64>,
     text_dirty: Cell<bool>,
+    /// When the pending save runs.
+    text_due: Cell<Option<Instant>>,
 }
 
 fn strings(items: &[&str]) -> gtk::StringList {
@@ -557,6 +563,7 @@ impl Inspector {
             loading: Cell::new(false),
             text_gen: Cell::new(0),
             text_dirty: Cell::new(false),
+            text_due: Cell::new(None),
         }
     }
 
@@ -909,10 +916,12 @@ impl Inspector {
     /// Forget unsaved text (the item it belongs to is going away).
     pub fn discard_text(&self) {
         self.text_dirty.set(false);
+        self.text_due.set(None);
     }
 
     /// Save pending text now.
     pub fn flush(&self, app: &Rc<App>) {
+        self.text_due.set(None);
         if !self.text_dirty.replace(false) {
             return;
         }
@@ -941,15 +950,34 @@ impl Inspector {
         }
     }
 
+    /// A title or name changed: save shortly after the last key.
     fn text_changed(&self, app: &Rc<App>) {
         if self.loading.get() {
             return;
         }
+        self.save_in(app, TEXT_DELAY);
+    }
+
+    /// The note changed: save a minute after the first unsaved change, so
+    /// typing does not write (and sync) on every pause.
+    fn note_changed(&self, app: &Rc<App>) {
+        if self.loading.get() {
+            return;
+        }
+        if self.text_dirty.get() && self.text_due.get().is_some() {
+            // A save is already on its way, at most a minute from now.
+            return;
+        }
+        self.save_in(app, NOTE_DELAY);
+    }
+
+    fn save_in(&self, app: &Rc<App>, delay: Duration) {
         self.text_dirty.set(true);
+        self.text_due.set(Some(Instant::now() + delay));
         let generation = self.text_gen.get() + 1;
         self.text_gen.set(generation);
         let weak = Rc::downgrade(app);
-        glib::timeout_add_local_once(TEXT_DELAY, move || {
+        glib::timeout_add_local_once(delay, move || {
             if let Some(app) = weak.upgrade()
                 && app.inspector.text_gen.get() == generation
             {
@@ -1000,9 +1028,18 @@ impl Inspector {
             let w = Rc::downgrade(app);
             me.note.buffer().connect_changed(move |_| {
                 if let Some(app) = w.upgrade() {
-                    app.inspector.text_changed(&app);
+                    app.inspector.note_changed(&app);
                 }
             });
+            // Leaving the note saves it.
+            let leave = gtk::EventControllerFocus::new();
+            let w = Rc::downgrade(app);
+            leave.connect_leave(move |_| {
+                if let Some(app) = w.upgrade() {
+                    app.inspector.flush(&app);
+                }
+            });
+            me.note.add_controller(leave);
             for entry in [&me.folder_name, &me.tag_name] {
                 let w = Rc::downgrade(app);
                 entry.connect_changed(move |_| {

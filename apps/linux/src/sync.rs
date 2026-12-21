@@ -230,14 +230,24 @@ impl Sync {
         Ok(())
     }
 
-    /// Start syncing with Dropbox after signing in. `account` names who
-    /// signed in. The caller saves the refresh token in the keyring.
+    /// Start syncing with Dropbox after signing in, or go on after signing
+    /// in again to the same account. `account` names who signed in. The
+    /// caller saves the refresh token in the keyring.
     pub fn set_dropbox(
         &mut self,
         model: &mut Model,
         client: Client,
         account: &str,
     ) -> Result<(), Error> {
+        // Signing in again to the same account: keep the local copy and what
+        // it has not sent yet.
+        let same_account = self.dropbox_account(model).as_deref() == Some(account);
+        if let Some(Target::Dropbox(d)) = &mut self.target
+            && same_account
+        {
+            d.client = Some(Arc::new(Mutex::new(client)));
+            return Ok(());
+        }
         self.leave(model)?;
         let store = model.store();
         store.set_device_setting(DROPBOX_KEY, "on")?;
@@ -393,6 +403,29 @@ mod tests {
                 _ => unreachable!(),
             })
             .collect()
+    }
+
+    #[test]
+    fn signing_in_again_keeps_the_copy_of_the_same_account() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut m = model(1);
+        let mut s = Sync::new(&m, meta(), dir.path()).unwrap();
+        let client = || Client::new(DROPBOX_APP_KEY, "token");
+        s.set_dropbox(&mut m, client(), "A <a@example.com>")
+            .unwrap();
+        let marker = s.copy_dir().join("pending-marker");
+        std::fs::create_dir_all(s.copy_dir()).unwrap();
+        std::fs::write(&marker, "x").unwrap();
+
+        s.set_dropbox(&mut m, client(), "A <a@example.com>")
+            .unwrap();
+        assert!(marker.exists(), "same account: the copy stays");
+        assert!(!s.waiting_for_sign_in());
+
+        s.set_dropbox(&mut m, client(), "B <b@example.com>")
+            .unwrap();
+        assert!(!marker.exists(), "another account starts afresh");
+        assert_eq!(s.dropbox_account(&m).as_deref(), Some("B <b@example.com>"));
     }
 
     #[test]

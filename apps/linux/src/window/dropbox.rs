@@ -129,6 +129,7 @@ impl App {
                 me.toast(&e.to_string());
                 return;
             }
+            me.sign_in_lost.set(false);
             me.last_sync_error.replace(None);
             me.ui.banner.set_revealed(false);
             me.toast("Connected to Dropbox");
@@ -176,6 +177,7 @@ impl App {
                     eprintln!("keyring: {e}");
                 }
             });
+            me.sign_in_lost.set(false);
             me.last_sync_error.replace(None);
             me.ui.banner.set_revealed(false);
             me.toast("Dropbox is disconnected");

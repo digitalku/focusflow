@@ -66,10 +66,18 @@ Under Flatpak the data folder is `~/.var/app/com.digitalku.focusflow/data/focusf
 Sync runs in these cases:
 
 - on start;
-- 3 s after a local change;
-- every 60 s;
-- when the window comes back to the front;
+- 1 minute after a local change (later changes go along with it);
+- when the last sync is 5 minutes old;
+- when the window comes back to the front and the last sync is 5 minutes old;
+- with Sync Now (or Ctrl+R);
 - on close.
+
+The sync button in the header opens the sync settings (Preferences → Sync),
+which show where this device syncs, when it last synced, and a Sync Now button.
+
+A task's note is saved a minute after its first unsaved change, or as soon as
+the cursor leaves the note, another item is picked or the window closes.
+Titles and names are saved half a second after the last key.
 
 With a folder, it runs on the main thread. With Dropbox, the slow parts run on
 worker threads: fetching what changed into the local copy, then sending what
@@ -99,7 +107,8 @@ anything not sent yet is kept and sent on the next start.
 - **View options** (eye button): for each perspective, choose what to show of completed and dropped tasks (Hide, Recent: the last 7 days, All), deferred tasks (Hide, Soon: starting in the next 7 days, All) and waiting tasks (Hide, Show, Only). Each perspective starts at Recent, Soon and Show; a change is kept in this computer's database until you change it again.
 - **Inspector**: shown or hidden with the header button or `i`, and it stays that way; selecting a task no longer opens or closes it. With nothing selected it says so. Its top, as in the web FocusFlow: "Status: Active" (or Waiting, Completed, Dropped) over one segment of Active, Waiting (hourglass) and Completed, with the current one filled, then Drop and Delete. Picking a status reopens a done or dropped task first; Waiting is an active task waiting on someone else. Drop is lit while the task is dropped; click it again to undrop.
 - **+ menu** (the arrow beside +): New Task (`n`) and New Subtask (Shift+N) everywhere, each with its key; New Project (Shift+Ctrl+N) and New Folder only in Projects; New Tag only in Tags.
-- **New tasks**, as in OmniFocus: `n` or the + button opens an empty row in the list itself, right under the selected task and at its level (under a selected project: its last action; nothing selected: the end of the list). Type the title and press Enter; the task is added there and the next empty row opens under it. Tab and Shift+Tab in the row make it a subtask of the task above or move it back out. Escape, or clicking elsewhere, closes the row and keeps what was typed. The row is open from the start: Start, Due, Repeat, the project (or Inbox) and the flag can be set before Enter, and the task is added with them; the next empty row keeps the project and flag but starts without dates or repeat. Picking another project moves the row to the end of that project. In Flagged, Forecast and the other lists that are not an outline, the row shows under the selection but the task goes where that view puts new tasks (Flagged: the Inbox, flagged).
+- **New tasks**, as in OmniFocus: `n` or the + button opens an empty row in the list itself, right under the selected task and at its level (under a selected project: its last action; nothing selected: the end of the list). Type the title and press Enter; the task is added there and the next empty row opens under it. Tab and Shift+Tab in the row make it a subtask of the task above or move it back out. Escape, or clicking elsewhere, closes the row and keeps what was typed. The row is open from the start: Start, Due, Repeat, the project (or Inbox) and the flag can be set before Enter, and the task is added with them; the next empty row keeps the project and flag but starts without the dates set in the row, or repeat. Picking another project moves the row to the end of that project. Next to a selected task, the new task starts with that task's start and due dates (its top-level action's, for a task inside another), and the next rows Enter opens keep them. In Flagged, Forecast and the other lists that are not an outline, the row shows under the selection and the task goes into the selected task's project (or the Inbox), right after its action; with nothing selected it goes where that view puts new tasks (Flagged: the Inbox, flagged).
+- **Quick Entry** (the tray button left of +, or Ctrl+N): a small window for one task, whatever the list shows. It goes to the Inbox unless another project is picked; start, due, flag and a note can be set too, and `#tag` words in the title work as in the new-task row. Enter or Add adds it; Escape or Cancel closes the window.
 - **Subtasks**: Shift+N, or New Subtask in the + menu or the right-click menu, opens the new-task row as the last subtask of the selected task (on a project the right-click menu says New Action). Tab and Shift+Tab (or Ctrl+] and Ctrl+[) indent the selected action into the one above it and outdent it again. Indent skips completed and dropped actions above; outdent never takes an action out of its project.
 - **Open row**, as in OmniFocus: the selected task opens in the list itself. Under its title: Start and Due (each with a calendar and Clear), Repeat, the project, its tags (the button opens the tag picker), the flag, and its note ("Add Note" when it has none). A task inside another task follows that task's dates and does not repeat, so its date buttons are greyed and Repeat is not there. Start is when the task becomes available; until then it is hidden like a deferred task, and the title line shows "Start {date}".
 - **Repeat**, as in the web FocusFlow: Never, Day, Week or Month, every N of them, and "Count from completion date". The button reads the rule back ("Every week on Monday", "Every 2 days after completion"); without a start date it asks for one to anchor the week or month. The rule is saved when its popover closes, by Escape or a click outside. Completing or dropping a repeating task adds the next one. A repeating task shows a repeat icon on its title line.
