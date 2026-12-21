@@ -36,6 +36,12 @@
     <control>pointing</control>
   </supports>
   <releases>
+    <release version="0.2.0" date="2026-12-21">
+      <description>
+        <p>Quick Entry adds a task to the Inbox or any project from a small window (Ctrl+N). A new action added next to a selected task goes into that task's project and starts with its dates.</p>
+        <p>Sync runs every few minutes instead of after every change, and the sync button shows where and when this device last synced. Notes save after a minute or when you leave them. The Dropbox sign-in is kept after the app's rename, and can be renewed from the sync settings.</p>
+      </description>
+    </release>
     <release version="0.1.0" date="2026-12-20">
       <description>
         <p>The first version: perspectives, projects and tags, sync through Dropbox or a folder, and backup and restore.</p>
