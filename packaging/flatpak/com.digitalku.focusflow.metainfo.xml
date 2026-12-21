@@ -36,6 +36,11 @@
     <control>pointing</control>
   </supports>
   <releases>
+    <release version="0.2.2" date="2026-12-21">
+      <description>
+        <p>An action whose start or due date you change stays in the list until you go to another view, even when its new dates no longer fit that view.</p>
+      </description>
+    </release>
     <release version="0.2.1" date="2026-12-21">
       <description>
         <p>An action you check off stays in the list, checked, until you go to another view, instead of disappearing at once when completed actions are hidden.</p>
