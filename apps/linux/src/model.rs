@@ -2,6 +2,8 @@
 //! it, and the edits the UI makes. Every edit is one local change (one clock)
 //! and is followed by a reload, so the UI always draws the stored state.
 
+use std::collections::HashSet;
+
 use chrono::{Local, NaiveDate, Utc};
 use focusflow_core::compute::{Computed, Context, Kind, compute};
 use focusflow_core::ids::new_id;
@@ -162,6 +164,12 @@ impl Model {
 
     pub fn view(&self, p: Perspective, toggles: Toggles) -> View {
         views::build(&self.ctx(), p, toggles)
+    }
+
+    /// A perspective that still lists `kept` (and what is under them),
+    /// whatever their status now.
+    pub fn view_keeping(&self, p: Perspective, toggles: Toggles, kept: &HashSet<Uuid>) -> View {
+        views::build(&self.ctx().keeping(kept), p, toggles)
     }
 
     pub fn search(&self, query: &str) -> View {

@@ -208,6 +208,9 @@ pub struct Ctx<'a> {
     pub computed: &'a Computed,
     pub index: &'a TreeIndex,
     pub today: NaiveDate,
+    /// Tasks that stay listed whatever their status, with their subtrees:
+    /// those just checked off, until the user leaves the view.
+    kept: Option<&'a HashSet<Uuid>>,
 }
 
 impl<'a> Ctx<'a> {
@@ -222,7 +225,39 @@ impl<'a> Ctx<'a> {
             computed,
             index,
             today,
+            kept: None,
         }
+    }
+
+    /// Keep these tasks listed even when the toggles or the perspective
+    /// would leave them out now (completed while the view was open).
+    pub fn keeping(mut self, kept: &'a HashSet<Uuid>) -> Self {
+        self.kept = Some(kept);
+        self
+    }
+
+    /// Whether the task, or one of its ancestors, is kept listed.
+    fn is_kept(&self, id: Uuid) -> bool {
+        let Some(kept) = self.kept.filter(|k| !k.is_empty()) else {
+            return false;
+        };
+        let mut seen = HashSet::new();
+        let mut cur = self.snap.task(id);
+        while let Some(t) = cur {
+            if kept.contains(&t.id) {
+                return true;
+            }
+            if !seen.insert(t.id) {
+                break;
+            }
+            cur = self.snap.parent_of(t);
+        }
+        false
+    }
+
+    /// Still to do, or kept listed.
+    fn remaining(&self, id: Uuid, s: &TaskState) -> bool {
+        s.is_remaining() || self.is_kept(id)
     }
 
     fn state(&self, id: Uuid) -> Option<&TaskState> {
@@ -244,6 +279,9 @@ impl<'a> Ctx<'a> {
         let Some((_, s)) = self.listed(id) else {
             return false;
         };
+        if self.is_kept(id) {
+            return true;
+        }
         match s.status {
             Status::Completed | Status::Dropped => match toggles.completed {
                 DoneShow::Hide => false,
@@ -613,7 +651,7 @@ fn build_all(ctx: &Ctx<'_>, p: Perspective, toggles: Toggles) -> View {
         Perspective::NoDate => {
             let matches = ctx.sorted_matches(toggles, |t, s| {
                 !t.is_project()
-                    && s.is_remaining()
+                    && ctx.remaining(t.id, s)
                     && s.effective_start.is_none()
                     && s.effective_due.is_none()
             });
@@ -622,7 +660,7 @@ fn build_all(ctx: &Ctx<'_>, p: Perspective, toggles: Toggles) -> View {
         Perspective::Review => {
             let today = ctx.today;
             let matches = ctx.sorted_matches(toggles, |t, s| {
-                s.is_remaining()
+                ctx.remaining(t.id, s)
                     && t.project
                         .as_ref()
                         .and_then(|p| p.next_review_at)
@@ -666,7 +704,7 @@ fn build_all(ctx: &Ctx<'_>, p: Perspective, toggles: Toggles) -> View {
                 };
                 // Dates are set on projects, top-level actions and Inbox items;
                 // nested actions follow them and come along as their subtree.
-                if s.kind == Kind::Nested || !s.is_remaining() {
+                if s.kind == Kind::Nested || !ctx.remaining(t.id, s) {
                     continue;
                 }
                 let Some(g) = ctx.forecast_group(t.id) else {

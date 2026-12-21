@@ -183,6 +183,9 @@ pub struct App {
     focus: Cell<Option<Focus>>,
     search: RefCell<String>,
     collapsed: RefCell<HashSet<Uuid>>,
+    /// Tasks checked off in the current view: they stay listed, checked,
+    /// until the user goes to another view.
+    just_completed: RefCell<HashSet<Uuid>>,
     rows: RefCell<Vec<RowData>>,
     /// Scrolling while a row is dragged near an edge: pixels per tick, and
     /// whether the tick runs.
@@ -252,6 +255,7 @@ impl App {
             focus: Cell::new(focus),
             search: RefCell::new(String::new()),
             collapsed: RefCell::new(HashSet::new()),
+            just_completed: RefCell::new(HashSet::new()),
             rows: RefCell::new(Vec::new()),
             scroll_speed: Cell::new(0.0),
             scrolling: Cell::new(false),
@@ -337,6 +341,7 @@ impl App {
                 self.act(|m| m.uncomplete(id));
             }
             Some(TaskStatus::Active) => {
+                self.just_completed.borrow_mut().insert(id);
                 if let Some(Outcome::NeedsConfirmation { remaining_children }) =
                     self.act(|m| m.complete(id, false))
                 {
@@ -638,7 +643,8 @@ impl App {
     /// A perspective as the list shows it: toggles, the quick filter,
     /// Focus, then the folder or project picked beside Projects.
     fn view_of(&self, m: &Model, p: Perspective) -> View {
-        let mut view = m.narrow(m.view(p, self.toggles_for(p)), &self.filter.borrow());
+        let view = m.view_keeping(p, self.toggles_for(p), &self.just_completed.borrow());
+        let mut view = m.narrow(view, &self.filter.borrow());
         if let Some(f) = self.focus_in(Nav::Perspective(p)) {
             view = m.focus(view, f);
         }
@@ -770,6 +776,7 @@ impl App {
         }
         self.nav.set(nav);
         self.draft.take();
+        self.just_completed.borrow_mut().clear();
         fill_add_menu(&self.ui.add_menu, nav);
         // The inspector follows the list: close it when the selected item is
         // not in the new perspective.

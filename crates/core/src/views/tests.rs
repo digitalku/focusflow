@@ -598,3 +598,39 @@ fn recent_soon_and_only_waiting() {
         ["# Upcoming", "Starts in 3 days"]
     );
 }
+
+#[test]
+fn tasks_just_checked_off_stay_listed_with_their_subtree() {
+    let mut k = Kit::new();
+    let p = k.project("P", ProjectType::Parallel);
+    let now = k.action(Some(p), "Done just now");
+    k.t(now).status = TaskStatus::Completed;
+    k.action(Some(now), "Its step");
+    let before = k.action(Some(p), "Done before");
+    k.t(before).status = TaskStatus::Completed;
+    k.action(Some(p), "Open");
+
+    let computed = compute(
+        &k.snap,
+        &Context {
+            today: today(),
+            due_soon_days: 2,
+        },
+    );
+    let index = TreeIndex::build(&k.snap);
+    let kept = HashSet::from([now]);
+    let ctx = Ctx::new(&k.snap, &computed, &index, today()).keeping(&kept);
+    let shown = |p| render(&k.snap, &build(&ctx, p, NONE));
+
+    assert_eq!(
+        shown(Perspective::Projects),
+        ["P", "  Done just now", "    Its step", "  Open"]
+    );
+    // Perspectives that list only what is left to do keep it too.
+    assert_eq!(
+        shown(Perspective::NoDate),
+        ["Done just now", "  Its step", "Open"]
+    );
+    // Without it, the view is as before.
+    assert_eq!(show(&k, Perspective::Projects, NONE), ["P", "  Open"]);
+}
