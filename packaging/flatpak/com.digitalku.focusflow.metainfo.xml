@@ -36,6 +36,11 @@
     <control>pointing</control>
   </supports>
   <releases>
+    <release version="0.2.1" date="2026-12-21">
+      <description>
+        <p>An action you check off stays in the list, checked, until you go to another view, instead of disappearing at once when completed actions are hidden.</p>
+      </description>
+    </release>
     <release version="0.2.0" date="2026-12-21">
       <description>
         <p>Quick Entry adds a task to the Inbox or any project from a small window (Ctrl+N). A new action added next to a selected task goes into that task's project and starts with its dates.</p>
