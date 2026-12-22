@@ -36,6 +36,18 @@
     <control>pointing</control>
   </supports>
   <releases>
+    <release version="0.2.3" date="2026-12-22">
+      <description>
+        <p>Fixes the app freezing, sometimes, when leaving a note in the inspector.</p>
+        <ul>
+          <li>Every date can be typed in words, such as tomorrow, 3 days, 1 year, fri or 25 dec.</li>
+          <li>Delete Now in Recently Deleted removes tasks for good, on every device.</li>
+          <li>An action moved to another project, flagged or tagged stays in the list, faded, until you go to another view.</li>
+          <li>Tags are picked in the open row, and repeat settings live in the inspector.</li>
+          <li>Projects lists nothing until a folder or project is picked, and picking a perspective closes the search.</li>
+        </ul>
+      </description>
+    </release>
     <release version="0.2.2" date="2026-12-21">
       <description>
         <p>An action whose start or due date you change stays in the list until you go to another view, even when its new dates no longer fit that view.</p>
