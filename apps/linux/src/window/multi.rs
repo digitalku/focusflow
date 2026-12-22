@@ -198,6 +198,38 @@ impl App {
         }
     }
 
+    /// Remove deleted tasks picked in Recently deleted for good, after
+    /// asking: there is no undo.
+    pub fn purge_deleted(self: &Rc<Self>, ids: Vec<Uuid>) {
+        if ids.is_empty() {
+            return;
+        }
+        let heading = match ids.len() {
+            1 => "Delete this task now?".to_string(),
+            n => format!("Delete {n} tasks now?"),
+        };
+        let body = "They are removed for good, with their subtasks, on every \
+                    device that syncs. This cannot be undone.";
+        let dialog = adw::AlertDialog::new(Some(&heading), Some(body));
+        dialog.add_response("cancel", "Cancel");
+        dialog.add_response("delete", "Delete Now");
+        dialog.set_response_appearance("delete", adw::ResponseAppearance::Destructive);
+        dialog.set_default_response(Some("cancel"));
+        dialog.set_close_response("cancel");
+        let me = self.clone();
+        dialog.connect_response(None, move |_, response| {
+            if response == "delete"
+                && let Some(n) = me.act(|m| m.purge_deleted(&ids))
+            {
+                me.toast(&match n {
+                    1 => "Deleted for good".to_string(),
+                    n => format!("Deleted {n} items for good"),
+                });
+            }
+        });
+        dialog.present(Some(&self.ui.window));
+    }
+
     /// Ctrl+A: every task in the list, as many as can go together.
     pub(super) fn select_all(self: &Rc<Self>) {
         self.ui.selection.select_all();
@@ -288,6 +320,7 @@ impl App {
                 .filter_map(|&id| m.snap.task(id))
                 .all(|t| t.flagged)
         };
+        self.keep_in_view(ids.iter().copied());
         self.act(|m| m.edit_tasks(&ids, |t| t.flagged = !all));
     }
 }

@@ -308,6 +308,7 @@ impl Bulk {
 
         let f = with_many(Rc::new(|app, ids| {
             let on = app.inspector.bulk.flagged.is_active();
+            app.keep_in_view(ids.iter().copied());
             app.act(|m| m.edit_tasks(&ids, |t| t.flagged = on));
         }));
         me.flagged.connect_active_notify(move |_| f());
@@ -364,6 +365,7 @@ impl Bulk {
             };
             app.fill_project_picker(p, current, move |app, to| {
                 let ids = app.inspector.many();
+                app.keep_in_view(ids.iter().copied());
                 app.act(|m| m.move_tasks(&ids, to));
             });
         });
@@ -379,6 +381,7 @@ impl Bulk {
                 .collect();
             fill_tag_picker(&app, p, tags, |app, tag| {
                 let ids = app.inspector.many();
+                app.keep_in_view(ids.iter().copied());
                 app.act(|m| m.tag_tasks(&ids, tag));
             });
         });
@@ -399,6 +402,7 @@ impl Bulk {
             }
             fill_tag_picker(&app, p, on, |app, tag| {
                 let ids = app.inspector.many();
+                app.keep_in_view(ids.iter().copied());
                 app.act(|m| m.untag_tasks(&ids, tag));
             });
         });

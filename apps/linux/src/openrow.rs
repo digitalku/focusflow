@@ -1,8 +1,9 @@
 //! The open row, as in OmniFocus: the selected task, and the new-task row,
-//! show their start and due dates, repeat, project, tags and flag under the
-//! title, to change right there; a task also shows its note.
+//! show their start and due dates, project, tags and flag under the title,
+//! to change right there; a task also shows its note. Repeat is set in the
+//! inspector, with the popover made here.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use chrono::{Datelike, NaiveDate};
@@ -19,9 +20,9 @@ pub struct OpenFields {
     pub due: Option<(NaiveDate, String)>,
     /// The dates come from the task it is inside, and are changed there.
     pub dates_follow: bool,
+    /// Shown as an icon on the title line; set in the inspector. Only
+    /// top-level actions repeat (domain-model §7).
     pub repeat: Option<Repeat>,
-    /// Only top-level actions repeat (domain-model §7).
-    pub can_repeat: bool,
     /// Its project ("Inbox" for none), where it can be moved: a top-level
     /// action. `None` hides the picker.
     pub project: Option<String>,
@@ -41,13 +42,14 @@ pub enum Target {
 pub enum Edit {
     Start(Option<NaiveDate>),
     Due(Option<NaiveDate>),
-    Repeat(Option<Repeat>),
     Flag(bool),
     /// The project picker is opening: fill it with the projects to pick
     /// (its child is a scrolled window waiting for the list).
     Projects(gtk::Popover),
-    /// Open the tag picker.
-    Tags,
+    /// The tag picker is opening: fill it (it has no child yet).
+    Tags(gtk::Popover),
+    /// The tag picker closed: save what was picked in it.
+    TagsDone,
     Note(String),
 }
 
@@ -86,8 +88,7 @@ fn unit_name(u: Unit) -> &'static str {
     }
 }
 
-/// The controls line: Start, Due, Repeat, Project, Tags (tasks only) and
-/// the flag.
+/// The controls line: Start, Due, Project, Tags (tasks only) and the flag.
 pub fn controls(f: &OpenFields, target: Target, tags: Option<&str>, send: &Send) -> gtk::Box {
     let line = gtk::Box::new(gtk::Orientation::Horizontal, 2);
     let follows = f.dates_follow.then_some("Follows the task it is in");
@@ -99,26 +100,11 @@ pub fn controls(f: &OpenFields, target: Target, tags: Option<&str>, send: &Send)
         let send = send.clone();
         move |d| send(Edit::Due(d))
     }));
-    if f.can_repeat {
-        line.append(&repeat_button(
-            f.repeat,
-            f.start.as_ref().map(|(d, _)| *d),
-            send,
-        ));
-    }
     if let Some(name) = &f.project {
         line.append(&project_button(name, send));
     }
     if let (Target::Task(_), Some(tags)) = (target, tags) {
-        let b = detail_button(
-            "ff-tag-symbolic",
-            if tags.is_empty() { "Tags" } else { tags },
-            tags.is_empty(),
-        );
-        b.set_tooltip_text(Some("Add or remove tags (t)"));
-        let send = send.clone();
-        b.connect_clicked(move |_| send(Edit::Tags));
-        line.append(&b);
+        line.append(&tags_button(tags, send));
     }
     let flag = gtk::ToggleButton::builder()
         .icon_name("emoji-flags-symbolic")
@@ -214,17 +200,7 @@ pub fn note(text: &str, send: Send) -> (gtk::Widget, Rc<dyn Fn()>) {
     (overlay.upcast(), save)
 }
 
-/// A small flat button of the open row: an icon and a word, dim when unset.
-fn detail_button(icon: &str, label: &str, unset: bool) -> gtk::Button {
-    let b = gtk::Button::builder()
-        .child(&detail_content(icon, label, unset))
-        .focus_on_click(false)
-        .build();
-    b.add_css_class("flat");
-    b.add_css_class("ff-detail");
-    b
-}
-
+/// An icon and a word for a button of the open row, dim when unset.
 fn detail_content(icon: &str, label: &str, unset: bool) -> gtk::Box {
     let b = gtk::Box::new(gtk::Orientation::Horizontal, 4);
     b.append(&gtk::Image::from_icon_name(icon));
@@ -275,8 +251,7 @@ fn date_button(
     {
         calendar.set_date(&dt);
     }
-    let body = gtk::Box::new(gtk::Orientation::Vertical, 6);
-    body.append(&calendar);
+    let body = date_body(&calendar);
     let clear = gtk::Button::with_label("Clear");
     clear.set_sensitive(date.is_some());
     body.append(&clear);
@@ -304,21 +279,117 @@ fn date_button(
     button
 }
 
+/// The class of the field above a calendar where a date is typed.
+const DATE_ENTRY: &str = "ff-date-entry";
+
+/// A calendar under a field where the date can be typed in words, as in
+/// OmniFocus ("tomorrow", "3 days", "fri", "25 dec"; see
+/// `focusflow_core::when`), with the day it reads shown under the field.
+/// Enter picks it, as a click on that day would (`on_day_picked`).
+pub(crate) fn date_body(calendar: &gtk::Calendar) -> gtk::Box {
+    let entry = gtk::Entry::builder()
+        .placeholder_text("tomorrow, 3 days, fri, 25 dec…")
+        .tooltip_text("Type a date and press Enter")
+        .build();
+    entry.add_css_class(DATE_ENTRY);
+    let read = gtk::Label::new(None);
+    read.add_css_class("caption");
+    read.add_css_class("dim-label");
+    read.set_xalign(0.0);
+    read.set_visible(false);
+    {
+        let read = read.clone();
+        entry.connect_changed(move |e| {
+            let text = e.text();
+            if text.trim().is_empty() {
+                read.set_visible(false);
+                e.remove_css_class("error");
+                return;
+            }
+            match focusflow_core::when::parse_date(&text, today()) {
+                Some(d) => {
+                    read.set_text(&d.format("%A, %-d %B %Y").to_string());
+                    e.remove_css_class("error");
+                }
+                None => {
+                    read.set_text("Not a date yet");
+                    e.add_css_class("error");
+                }
+            }
+            read.set_visible(true);
+        });
+    }
+    // Empty each time the picker opens.
+    entry.connect_map(|e| e.set_text(""));
+    let body = gtk::Box::new(gtk::Orientation::Vertical, 6);
+    body.append(&entry);
+    body.append(&read);
+    body.append(calendar);
+    body
+}
+
+fn today() -> NaiveDate {
+    chrono::Local::now().date_naive()
+}
+
+/// The typed-date field beside `calendar`, if it has one (`date_body`).
+fn date_entry(calendar: &gtk::Calendar) -> Option<gtk::Entry> {
+    let mut child = calendar.parent()?.first_child();
+    while let Some(c) = child {
+        if c.has_css_class(DATE_ENTRY) {
+            return c.downcast().ok();
+        }
+        child = c.next_sibling();
+    }
+    None
+}
+
 /// Call `f` when a day is picked in the calendar, the day already selected
 /// included: the calendar tells only of a change, so clicking the day it
-/// shows (today, when it has no date yet) would do nothing.
+/// shows (today, when it has no date yet) would do nothing. A date typed
+/// in the field above it (`date_body`) is picked with Enter: the calendar
+/// moves to it, then `f` gets it.
 pub(crate) fn on_day_picked(calendar: &gtk::Calendar, f: impl Fn(NaiveDate) + 'static) {
     let f = Rc::new(f);
     let date_of = |c: &gtk::Calendar| {
         let dt = c.date();
         NaiveDate::from_ymd_opt(dt.year(), dt.month() as u32, dt.day_of_month() as u32)
     };
+    // Set while a typed date moves the calendar, which may report it.
+    let typing = Rc::new(Cell::new(false));
     {
-        let f = f.clone();
+        let (f, typing) = (f.clone(), typing.clone());
         calendar.connect_day_selected(move |c| {
+            if typing.get() {
+                return;
+            }
             if let Some(d) = date_of(c) {
                 f(d);
             }
+        });
+    }
+    if let Some(entry) = date_entry(calendar) {
+        let (f, calendar) = (f.clone(), calendar.downgrade());
+        entry.connect_activate(move |e| {
+            let Some(d) = focusflow_core::when::parse_date(&e.text(), today()) else {
+                e.error_bell();
+                return;
+            };
+            if let Some(c) = calendar.upgrade()
+                && let Ok(dt) = glib::DateTime::from_local(
+                    d.year(),
+                    d.month() as i32,
+                    d.day() as i32,
+                    0,
+                    0,
+                    0.0,
+                )
+            {
+                typing.set(true);
+                c.set_date(&dt);
+                typing.set(false);
+            }
+            f(d);
         });
     }
     // Seen before the calendar acts on the press: when the press is on the
@@ -354,12 +425,13 @@ pub(crate) fn on_day_picked(calendar: &gtk::Calendar, f: impl Fn(NaiveDate) + 's
 }
 
 /// Repeat, as in the Laravel app: Never, or every N days, weeks or months,
-/// counted from the schedule or from completion. The rule is saved when the
-/// popover closes, so changing it does not rebuild the row under it.
-fn repeat_button(rule: Option<Repeat>, start: Option<NaiveDate>, send: &Send) -> gtk::MenuButton {
-    let label = rule.map_or_else(|| "Repeat".to_string(), |r| repeat_summary(&r, start));
-    let content = detail_content("media-playlist-repeat-symbolic", &label, rule.is_none());
-
+/// counted from the schedule or from completion. `done` gets the rule when
+/// the popover closes, if it changed, so changing it redraws nothing under it.
+pub(crate) fn repeat_popover(
+    rule: Option<Repeat>,
+    start: Option<NaiveDate>,
+    done: impl Fn(Option<Repeat>) + 'static,
+) -> gtk::Popover {
     // Buttons side by side, not a drop-down: a popover opened inside this
     // one stops it closing when the user clicks outside.
     let units = gtk::Box::new(gtk::Orientation::Horizontal, 0);
@@ -483,17 +555,39 @@ fn repeat_button(rule: Option<Repeat>, start: Option<NaiveDate>, send: &Send) ->
     from_completion.connect_toggled(move |_| show());
 
     let popover = gtk::Popover::builder().child(&body).build();
-    let send = send.clone();
     popover.connect_closed(move |_| {
         // A number typed without Enter counts too.
         interval.update();
         let now = read();
         if now != rule {
-            send(Edit::Repeat(now));
+            done(now);
         }
     });
-    detail_menu(&content, &popover, "Repeat")
+    popover
 }
+
+/// The tags, picked from a list the window fills as the picker opens; what
+/// is picked is saved as it closes.
+fn tags_button(tags: &str, send: &Send) -> gtk::MenuButton {
+    let content = detail_content(
+        "ff-tag-symbolic",
+        if tags.is_empty() { "Tags" } else { tags },
+        tags.is_empty(),
+    );
+    let popover = gtk::Popover::new();
+    {
+        let send = send.clone();
+        popover.connect_show(move |p| send(Edit::Tags(p.clone())));
+    }
+    let send = send.clone();
+    popover.connect_closed(move |_| send(Edit::TagsDone));
+    let button = detail_menu(&content, &popover, "Add or remove tags (t)");
+    button.add_css_class(TAGS_BUTTON);
+    button
+}
+
+/// The class of the open row's Tags button, for t to find it.
+pub const TAGS_BUTTON: &str = "ff-row-tags";
 
 /// The project, picked from a list the window fills as the picker opens.
 fn project_button(name: &str, send: &Send) -> gtk::MenuButton {

@@ -3,7 +3,7 @@
 //! opens it as a subtask of the selected task. Enter adds the task and opens
 //! the next row under it; Tab and Shift+Tab move the row in and out.
 //! Escape, or leaving the row, closes it, and text left in it is kept.
-//! The row is open: start and due dates, repeat, project and flag can be
+//! The row is open: start and due dates, project and flag can be
 //! set before the task is added.
 //!
 //! Next to a selected task, the new task goes in that task's project (in
@@ -230,7 +230,6 @@ impl App {
             due: shown(new.due),
             dates_follow: !top,
             repeat: new.repeat.filter(|_| top),
-            can_repeat: top,
             project,
             flagged: new.flagged,
         }
@@ -254,9 +253,8 @@ impl App {
             match e {
                 Edit::Start(x) => d.new.start = x,
                 Edit::Due(x) => d.new.due = x,
-                Edit::Repeat(r) => d.new.repeat = r,
                 Edit::Flag(on) => d.new.flagged = on,
-                Edit::Projects(_) | Edit::Tags | Edit::Note(_) => return,
+                Edit::Projects(_) | Edit::Tags(_) | Edit::TagsDone | Edit::Note(_) => return,
             }
         }
         self.refresh();
@@ -542,11 +540,11 @@ mod tests {
                 due: None,
                 dates_follow: false,
                 repeat: None,
-                can_repeat: true,
                 project: None,
                 flagged: false,
             },
             note: String::new(),
+            leaving: false,
         })
     }
 

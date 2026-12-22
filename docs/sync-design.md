@@ -136,6 +136,15 @@ that the sync files use). Unknown fields are simply more keys in that object.
   carries a newer `deleted: false` clock, wins, and brings the content back
   from that device's file. Purged tombstones are kept indefinitely in v1 (they
   are tiny).
+- **Purge now** ("Delete now" in Recently deleted): the device sets a `purged:
+  true` field on the tombstone with a new clock and purges it at once, keeping
+  `id`, `deleted`, `purged` and their clocks. The field syncs like any other,
+  and the purge rule after each merge also drops tombstones whose `purged`
+  clock is newer than their `deleted` clock, so every device purges them and
+  content from a device that has not seen the flag is dropped again. A
+  restore on such a device still wins (newer `deleted: false`). A later delete
+  has a newer `deleted` clock than the old flag, so that delete is kept for
+  30 days as usual.
 - **Relations by UUID**: `parent_id`, `folder_id`, tag `parent_id`, and
   task-tag links as their own entity (`task_tags.json`), so tags added on two
   devices at once are both kept.

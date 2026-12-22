@@ -918,6 +918,19 @@ impl Model {
         Ok(ids)
     }
 
+    /// Remove deleted tasks for good, with the subtasks deleted together
+    /// with them, without waiting 30 days. Every device drops them when it
+    /// syncs. Returns how many were removed, subtasks included.
+    pub fn purge_deleted(&mut self, ids: &[Uuid]) -> Result<usize> {
+        let mut all = Vec::new();
+        for &id in ids {
+            all.extend(self.store.restore_group(id)?);
+        }
+        let n = self.store.purge_now(&all)?;
+        self.reload()?;
+        Ok(n)
+    }
+
     /// Delete a folder. Its projects and subfolders move to its parent, so
     /// nothing disappears with it.
     pub fn delete_folder(&mut self, id: Uuid) -> Result<()> {

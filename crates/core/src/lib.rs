@@ -11,6 +11,7 @@ pub mod order;
 pub mod repeat;
 pub mod snapshot;
 pub mod views;
+pub mod when;
 
 #[cfg(test)]
 mod testkit;

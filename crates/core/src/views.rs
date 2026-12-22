@@ -542,6 +542,76 @@ impl<'a> Ctx<'a> {
     }
 }
 
+/// Put back what `next` lost of `prev` for tasks still kept in view: each
+/// such task's row, with the rows under it in `prev`, goes after the row it
+/// followed there. A task moved to another project or out of a perspective's
+/// reach so stays where it was until the user leaves the view. Rows `next`
+/// has already stay where `next` has them.
+pub fn hold(prev: &View, mut next: View, keep: impl Fn(Uuid) -> bool) -> View {
+    let mut present: HashSet<Item> = next.rows().map(|r| r.item).collect();
+    for (si, section) in prev.sections.iter().enumerate() {
+        let rows = &section.rows;
+        let mut i = 0;
+        while i < rows.len() {
+            let row = &rows[i];
+            let held =
+                matches!(row.item, Item::Task(id) if keep(id)) && !present.contains(&row.item);
+            if !held {
+                i += 1;
+                continue;
+            }
+            let end = (i + 1..rows.len())
+                .find(|&j| rows[j].depth <= row.depth)
+                .unwrap_or(rows.len());
+            let block: Vec<Row> = rows[i..end]
+                .iter()
+                .filter(|r| !present.contains(&r.item))
+                .cloned()
+                .collect();
+            let target = match next.sections.iter().position(|s| s.group == section.group) {
+                Some(t) => t,
+                None => {
+                    // Where the section was among those `next` still has.
+                    let at = next
+                        .sections
+                        .iter()
+                        .take_while(|s| prev.sections[..si].iter().any(|p| p.group == s.group))
+                        .count();
+                    next.sections.insert(
+                        at,
+                        Section {
+                            group: section.group,
+                            rows: Vec::new(),
+                        },
+                    );
+                    at
+                }
+            };
+            let into = &mut next.sections[target].rows;
+            // After the nearest row above it that is still there, and the
+            // rows deeper than the block that follow that one.
+            let at = rows[..i]
+                .iter()
+                .rev()
+                .find_map(|above| into.iter().position(|r| r.item == above.item))
+                .map_or(0, |p| {
+                    let mut q = p + 1;
+                    while q < into.len() && into[q].depth > row.depth {
+                        q += 1;
+                    }
+                    q
+                });
+            present.extend(block.iter().map(|r| r.item));
+            into.splice(at..at, block);
+            i = end;
+        }
+    }
+    for s in &mut next.sections {
+        set_has_children(&mut s.rows);
+    }
+    next
+}
+
 fn item_id(item: Item) -> Uuid {
     match item {
         Item::Folder(id) | Item::Tag(id) | Item::Task(id) => id,

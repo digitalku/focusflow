@@ -15,7 +15,7 @@ use focusflow_core::ops::Outcome;
 
 use crate::model::BulkStatus;
 use focusflow_core::views::{
-    DeferredShow, DoneShow, EnergyFilter, Filter, Focus, Item, Perspective, Toggles, View,
+    self, DeferredShow, DoneShow, EnergyFilter, Filter, Focus, Item, Perspective, Toggles, View,
     WaitingShow,
 };
 use focusflow_store::Store;
@@ -39,6 +39,7 @@ mod multi;
 mod projcol;
 mod quick;
 mod rowctl;
+mod tagpick;
 
 /// After a local change, sync this long later; changes made meanwhile go
 /// along in the same sync. Closing the window syncs at once.
@@ -183,9 +184,14 @@ pub struct App {
     focus: Cell<Option<Focus>>,
     search: RefCell<String>,
     collapsed: RefCell<HashSet<Uuid>>,
-    /// Tasks checked off or given other dates in the current view: they
-    /// stay listed until the user goes to another view.
+    /// What the open row's tag picker has picked so far.
+    tag_edit: RefCell<Option<tagpick::TagEdit>>,
+    /// Tasks checked off, given other dates or moved in the current view:
+    /// they stay listed until the user goes to another view.
     kept_in_view: RefCell<HashSet<Uuid>>,
+    /// The perspective's view as last shown, for putting kept tasks back
+    /// where they were when they no longer belong.
+    shown_view: RefCell<View>,
     rows: RefCell<Vec<RowData>>,
     /// Scrolling while a row is dragged near an edge: pixels per tick, and
     /// whether the tick runs.
@@ -218,7 +224,6 @@ pub struct App {
     project_scope: Cell<Option<Focus>>,
     project_lines: RefCell<Vec<crate::model::TreeLine>>,
     filling_column: Cell<bool>,
-    column_just_picked: Cell<bool>,
 }
 
 impl App {
@@ -256,6 +261,8 @@ impl App {
             search: RefCell::new(String::new()),
             collapsed: RefCell::new(HashSet::new()),
             kept_in_view: RefCell::new(HashSet::new()),
+            shown_view: RefCell::new(View::default()),
+            tag_edit: RefCell::new(None),
             rows: RefCell::new(Vec::new()),
             scroll_speed: Cell::new(0.0),
             scrolling: Cell::new(false),
@@ -275,7 +282,6 @@ impl App {
             project_scope: Cell::new(None),
             project_lines: RefCell::new(Vec::new()),
             filling_column: Cell::new(false),
-            column_just_picked: Cell::new(false),
         });
         this.ui
             .split
@@ -325,10 +331,14 @@ impl App {
         }
     }
 
-    /// Edit one task. One given other dates stays in the list until the
-    /// user leaves the view, even if its dates no longer fit it.
+    /// Edit one task. One given other dates or flagged otherwise stays in
+    /// the list until the user leaves the view, even if it no longer fits it.
     pub fn edit_task(self: &Rc<Self>, id: Uuid, edit: impl FnOnce(&mut Task)) {
-        let dates = |m: &Model| m.snap.task(id).map(|t| (t.start_date, t.due_date));
+        let dates = |m: &Model| {
+            m.snap
+                .task(id)
+                .map(|t| (t.start_date, t.due_date, t.flagged))
+        };
         self.act(|m| {
             let before = dates(m);
             let edited = m.edit_task(id, edit);
@@ -658,19 +668,51 @@ impl App {
 
     /// A perspective as the list shows it: toggles, the quick filter,
     /// Focus, then the folder or project picked beside Projects.
-    fn view_of(&self, m: &Model, p: Perspective) -> View {
-        let view = m.view_keeping(p, self.toggles_for(p), &self.kept_in_view.borrow());
+    /// The perspective as listed, still listing `kept` when given.
+    fn view_of(&self, m: &Model, p: Perspective, kept: Option<&HashSet<Uuid>>) -> View {
+        let view = match kept {
+            Some(kept) => m.view_keeping(p, self.toggles_for(p), kept),
+            None => m.view(p, self.toggles_for(p)),
+        };
         let mut view = m.narrow(view, &self.filter.borrow());
         if let Some(f) = self.focus_in(Nav::Perspective(p)) {
             view = m.focus(view, f);
         }
-        // The folder or project picked in the column beside Projects.
-        if p == Perspective::Projects
-            && let Some(s) = self.project_scope.get()
-        {
-            view = m.focus(view, s);
+        // The folder or project picked in the column beside Projects; with
+        // none picked the list is empty.
+        if p == Perspective::Projects {
+            match self.project_scope.get() {
+                Some(s) => view = m.focus(view, s),
+                None => return View::default(),
+            }
         }
         view
+    }
+
+    /// The perspective with the tasks kept in view where they were shown,
+    /// even those that no longer belong in it (moved to another project, for
+    /// one), and the tasks that will go when the user leaves the view.
+    fn view_keeping_in_place(&self, m: &Model, p: Perspective) -> (View, HashSet<Uuid>) {
+        let kept = self.kept_in_view.borrow();
+        let mut view = self.view_of(m, p, Some(&kept));
+        let mut leaving = HashSet::new();
+        if !kept.is_empty() {
+            let shown = self.shown_view.borrow();
+            view = views::hold(&shown, view, |id| {
+                kept.contains(&id) && m.snap.task(id).is_some()
+            });
+            let plain: HashSet<Item> = self.view_of(m, p, None).rows().map(|r| r.item).collect();
+            leaving = view
+                .rows()
+                .filter(|r| !plain.contains(&r.item))
+                .filter_map(|r| match r.item {
+                    Item::Task(id) => Some(id),
+                    _ => None,
+                })
+                .collect();
+        }
+        self.shown_view.replace(view.clone());
+        (view, leaving)
     }
 
     /// The focus where it applies: not in the Inbox (its items are in no
@@ -784,15 +826,38 @@ impl App {
         {
             self.ui.nav_list.select_row(Some(&row));
         }
+        // Picking the perspective already shown still ends a search.
+        self.nav_changed(nav);
+    }
+
+    /// Close the search bar and drop its query. Returns whether there was a
+    /// search to close.
+    fn close_search(&self) -> bool {
+        let open = self.ui.search_bar.is_search_mode() || !self.search.borrow().is_empty();
+        if open {
+            self.search.replace(String::new());
+            self.ui.search_bar.set_search_mode(false);
+        }
+        open
     }
 
     fn nav_changed(self: &Rc<Self>, nav: Nav) {
+        // Going to a perspective leaves the search for it.
+        let searched = self.close_search();
         if self.nav.get() == nav {
+            if searched {
+                self.refresh();
+            }
             return;
         }
         self.nav.set(nav);
         self.draft.take();
         self.kept_in_view.borrow_mut().clear();
+        self.shown_view.take();
+        // Projects opens empty, until a folder or project is picked beside it.
+        if nav == Nav::Perspective(Perspective::Projects) {
+            self.project_scope.set(None);
+        }
         fill_add_menu(&self.ui.add_menu, nav);
         // The inspector follows the list: close it when the selected item is
         // not in the new perspective.
@@ -834,13 +899,19 @@ impl App {
             } else {
                 match nav {
                     Nav::Perspective(p) => {
-                        let view = self.view_of(&m, p);
-                        let rows = rows::rows_for(
+                        let (view, leaving) = self.view_keeping_in_place(&m, p);
+                        let mut rows = rows::rows_for(
                             &m,
                             &view,
                             &collapsed,
                             matches!(p, Perspective::Projects | Perspective::Inbox),
                         );
+                        for r in &mut rows {
+                            if let RowData::Task(t) = r {
+                                // A checked-off row already shows it is done.
+                                t.leaving = leaving.contains(&t.id) && !t.completed && !t.dropped;
+                            }
+                        }
                         (
                             match scope {
                                 Some(s) => self.rows_in_scope(rows, s),
@@ -902,6 +973,11 @@ impl App {
                 }
             } else if searching {
                 ("No matches", "Nothing has that in its title or note.")
+            } else if nav == Nav::Perspective(Perspective::Projects) {
+                (
+                    "Pick a project",
+                    "Choose a folder or project in the column to see what is in it.",
+                )
             } else if filtered {
                 (
                     "Nothing matches the filter",
@@ -947,7 +1023,7 @@ impl App {
             return None;
         };
         let m = self.model.borrow();
-        let view = self.view_of(&m, p);
+        let view = self.view_of(&m, p, Some(&self.kept_in_view.borrow()));
         view.rows().position(|r| match (r.item, sel) {
             (Item::Task(a), Selection::Task(b))
             | (Item::Folder(a), Selection::Folder(b))
@@ -1241,19 +1317,14 @@ impl App {
         match e {
             Edit::Start(d) => self.edit_task(id, move |t| t.start_date = d),
             Edit::Due(d) => self.edit_task(id, move |t| t.due_date = d),
-            Edit::Repeat(r) => self.edit_task(id, move |t| t.repeat = r),
             Edit::Flag(on) => self.edit_task(id, move |t| t.flagged = on),
             Edit::Note(note) => self.edit_task(id, move |t| t.note = note),
-            Edit::Tags => {
-                if self.inspector.current() != Some(Selection::Task(id)) {
-                    self.select(Selection::Task(id));
-                }
-                self.ui.split.set_show_sidebar(true);
-                self.inspector.pick_tag();
-            }
+            Edit::Tags(popover) => self.open_tag_picker(&popover, id),
+            Edit::TagsDone => self.close_tag_picker(),
             Edit::Projects(popover) => {
                 let current = self.model.borrow().project_of(id).map(|p| p.id);
                 self.fill_project_picker(&popover, Some(current), move |me, to| {
+                    me.keep_in_view([id]);
                     me.act(|m| m.move_task(id, to));
                 });
             }
@@ -2000,7 +2071,10 @@ impl App {
                 "Ctrl+Shift+F",
                 "Focus on the selected project or folder, or unfocus",
             ),
-            ("Delete", "Delete (kept 30 days in Recently deleted)"),
+            (
+                "Delete",
+                "Delete (kept 30 days in Recently deleted; there, delete now)",
+            ),
             ("Ctrl+click / Shift+click", "Select several tasks"),
             ("Shift+↑ / Shift+↓", "Select more tasks"),
             ("Ctrl+A", "Select all the tasks shown"),
@@ -2107,10 +2181,16 @@ impl App {
                 self.ui.split.set_show_sidebar(!shown);
             }
             gdk::Key::t => {
-                if task.is_some() {
+                // The open row's picker; the inspector's when no row is open.
+                if let Some(button) = self.open_row_tags_button() {
+                    button.popup();
+                } else if task.is_some() {
                     self.ui.split.set_show_sidebar(true);
                     self.inspector.pick_tag();
                 }
+            }
+            gdk::Key::Delete | gdk::Key::KP_Delete if self.nav.get() == Nav::RecentlyDeleted => {
+                self.purge_deleted(self.inspector.deleted());
             }
             gdk::Key::Delete | gdk::Key::KP_Delete => {
                 let ids = self.selected_tasks();
@@ -2650,6 +2730,14 @@ fn connect(app: &Rc<App>) {
                 me.nav_changed(NAV[row.index() as usize].0);
             }
         });
+        // A click on the perspective already shown is no selection change,
+        // but it still ends a search.
+        let weak = Rc::downgrade(app);
+        ui.nav_list.connect_row_activated(move |_, row| {
+            if let Some(me) = weak.upgrade() {
+                me.nav_changed(NAV[row.index() as usize].0);
+            }
+        });
     }
 
     // The Projects column
@@ -2658,12 +2746,6 @@ fn connect(app: &Rc<App>) {
         ui.project_list.connect_row_selected(move |_, row| {
             if let (Some(me), Some(row)) = (weak.upgrade(), row) {
                 me.project_row_selected(row.index());
-            }
-        });
-        let weak = Rc::downgrade(app);
-        ui.project_list.connect_row_activated(move |_, _| {
-            if let Some(me) = weak.upgrade() {
-                me.project_row_activated();
             }
         });
         rowctl::attach_column(app);
@@ -2916,7 +2998,9 @@ fn connect(app: &Rc<App>) {
                 .get()
                 .is_none_or(|t| t.elapsed() > SYNC_ON_FOCUS_AFTER);
             if w.is_active() && stale {
-                me.sync_now();
+                // After the window has taken the focus: a sync saves pending
+                // text and redraws rows.
+                glib::idle_add_local_once(move || me.sync_now());
             }
         });
         let weak = Rc::downgrade(app);

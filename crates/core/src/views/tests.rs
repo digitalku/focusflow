@@ -678,3 +678,94 @@ fn tasks_just_given_other_dates_stay_listed() {
     );
     assert_eq!(show(&k, Perspective::NoDate, NONE), ["Untouched"]);
 }
+
+#[test]
+fn tasks_moved_away_are_held_where_they_were() {
+    let mut k = Kit::new();
+    let p = k.project("P", ProjectType::Parallel);
+    k.action(None, "First");
+    let moved = k.action(None, "Moved");
+    k.action(Some(moved), "Its step");
+    k.action(None, "Last");
+    let gone = k.action(None, "Deleted");
+
+    let ctx_of = |snap: &Snapshot| {
+        let computed = compute(
+            snap,
+            &Context {
+                today: today(),
+                due_soon_days: 2,
+            },
+        );
+        let index = TreeIndex::build(snap);
+        (computed, index)
+    };
+    let (c, i) = ctx_of(&k.snap);
+    let prev = build(
+        &Ctx::new(&k.snap, &c, &i, today()),
+        Perspective::Inbox,
+        NONE,
+    );
+
+    // Moved into P, and another one gone for good.
+    k.t(moved).parent_id = Some(p);
+    k.snap.tasks.remove(&gone);
+    let (c, i) = ctx_of(&k.snap);
+    let next = build(
+        &Ctx::new(&k.snap, &c, &i, today()),
+        Perspective::Inbox,
+        NONE,
+    );
+    assert_eq!(render(&k.snap, &next), ["First", "Last"]);
+
+    // The caller keeps only tasks that are still there.
+    let kept = |id| (id == moved || id == gone) && k.snap.task(id).is_some();
+    let held = hold(&prev, next.clone(), kept);
+    assert_eq!(
+        render(&k.snap, &held),
+        ["First", "Moved", "  Its step", "Last"]
+    );
+    // Held again on the next change, from the view as shown.
+    assert_eq!(
+        render(&k.snap, &hold(&held, next.clone(), kept)),
+        render(&k.snap, &held)
+    );
+    // Not kept: gone.
+    assert_eq!(
+        render(&k.snap, &hold(&prev, next, |_| false)),
+        ["First", "Last"]
+    );
+}
+
+#[test]
+fn a_held_row_brings_back_its_section() {
+    let a = Uuid::from_u128(1);
+    let b = Uuid::from_u128(2);
+    let row = |id| Row {
+        item: Item::Task(id),
+        depth: 0,
+        has_children: false,
+    };
+    let prev = View {
+        sections: vec![
+            Section {
+                group: Some(Group::Today),
+                rows: vec![row(a)],
+            },
+            Section {
+                group: Some(Group::Upcoming),
+                rows: vec![row(b)],
+            },
+        ],
+    };
+    let next = View {
+        sections: vec![Section {
+            group: Some(Group::Upcoming),
+            rows: vec![row(b)],
+        }],
+    };
+    let held = hold(&prev, next, |id| id == a);
+    let groups: Vec<_> = held.sections.iter().map(|s| s.group).collect();
+    assert_eq!(groups, [Some(Group::Today), Some(Group::Upcoming)]);
+    assert_eq!(held.sections[0].rows, [row(a)]);
+}

@@ -62,6 +62,12 @@ impl FromStr for Kind {
 /// The name of the tombstone field.
 pub const DELETED: &str = "deleted";
 
+/// Set on a tombstone to purge it now rather than after 30 days ("Delete
+/// now" in Recently deleted). It syncs like any field, so every device
+/// purges it; it holds only while its clock is newer than the delete's, so
+/// a later delete of a restored item is kept again.
+pub const PURGED: &str = "purged";
+
 /// One item: its fields (without `id`) and a clock for every field.
 ///
 /// Invariant: `fields` and `clocks` have the same keys.
@@ -94,6 +100,18 @@ impl Record {
 
     pub fn deleted_clock(&self) -> Option<Hlc> {
         self.clocks.get(DELETED).copied()
+    }
+
+    /// Whether the tombstone was asked to go now, after its last delete.
+    pub fn purge_asked(&self) -> bool {
+        self.is_deleted()
+            && self.fields.get(PURGED).and_then(Value::as_bool) == Some(true)
+            && self.clocks.get(PURGED) > self.clocks.get(DELETED)
+    }
+
+    /// Whether only the tombstone is left: no content to show or restore.
+    pub fn is_purged(&self) -> bool {
+        self.is_deleted() && self.fields.keys().all(|k| k == DELETED || k == PURGED)
     }
 
     pub fn max_clock(&self) -> Option<Hlc> {
@@ -135,14 +153,15 @@ impl Record {
         changed
     }
 
-    /// Drop the content of a tombstone, keeping `deleted` and its clock
-    /// (sync-design §4, purge). Returns whether anything was dropped.
+    /// Drop the content of a tombstone, keeping `deleted`, `purged` and
+    /// their clocks (sync-design §4, purge). Returns whether anything was
+    /// dropped.
     pub fn purge(&mut self) -> bool {
-        if !self.is_deleted() || self.fields.len() == 1 {
+        if self.is_purged() || !self.is_deleted() {
             return false;
         }
-        self.fields.retain(|k, _| k == DELETED);
-        self.clocks.retain(|k, _| k == DELETED);
+        self.fields.retain(|k, _| k == DELETED || k == PURGED);
+        self.clocks.retain(|k, _| k == DELETED || k == PURGED);
         true
     }
 }

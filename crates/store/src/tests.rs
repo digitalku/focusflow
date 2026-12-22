@@ -280,6 +280,72 @@ fn tombstones_are_purged_after_30_days() {
 }
 
 #[test]
+fn deleted_tasks_purged_now_go_on_every_device() {
+    let mut a = store(1);
+    let mut b = store(2);
+    let t = task("Gone");
+    a.write(&[&t]).unwrap();
+    let mut snap = a.load().unwrap().snapshot;
+    let c = ops::delete_task(&mut snap, t.id).unwrap();
+    a.apply(&snap, &c).unwrap();
+    b.merge(all_records(&a)).unwrap();
+    let full = a.record(Kind::Task, t.id).unwrap().unwrap();
+
+    // Live tasks are not purged.
+    let live = task("Live");
+    a.write(&[&live]).unwrap();
+    assert_eq!(a.purge_now(&[t.id, live.id]).unwrap(), 1);
+    assert!(a.recently_deleted().unwrap().is_empty());
+    assert!(a.load().unwrap().snapshot.task(live.id).is_some());
+    assert!(a.record(Kind::Task, t.id).unwrap().unwrap().is_purged());
+
+    // Content from a device that has not seen it yet is dropped again.
+    let report = a.merge([full]).unwrap();
+    assert_eq!(report.purged, 1);
+    assert!(a.recently_deleted().unwrap().is_empty());
+
+    // The other device purges its copy when it reads the change.
+    assert_eq!(b.recently_deleted().unwrap().len(), 1);
+    let report = b.merge(all_records(&a)).unwrap();
+    assert_eq!(report.purged, 1);
+    assert!(b.recently_deleted().unwrap().is_empty());
+}
+
+#[test]
+fn a_task_deleted_again_after_a_restore_is_kept_again() {
+    let mut a = store(1);
+    let mut b = store(2);
+    let t = task("Back");
+    a.write(&[&t]).unwrap();
+    let mut snap = a.load().unwrap().snapshot;
+    let c = ops::delete_task(&mut snap, t.id).unwrap();
+    a.apply(&snap, &c).unwrap();
+    b.merge(all_records(&a)).unwrap();
+    a.purge_now(&[t.id]).unwrap();
+
+    // Restored on a device that had not heard of the purge: it wins.
+    advance(1000);
+    let mut snap_b = b.load().unwrap().snapshot;
+    let ids = b.restore_group(t.id).unwrap();
+    let c = ops::restore_tasks(&mut snap_b, &ids).unwrap();
+    b.apply(&snap_b, &c).unwrap();
+    a.merge(all_records(&b)).unwrap();
+    assert_eq!(a.load().unwrap().snapshot.task(t.id).unwrap().title, "Back");
+
+    // Deleted again: back in Recently deleted, not purged by the old flag.
+    advance(1000);
+    let mut snap = a.load().unwrap().snapshot;
+    let c = ops::delete_task(&mut snap, t.id).unwrap();
+    a.apply(&snap, &c).unwrap();
+    assert_eq!(a.purge().unwrap(), 0);
+    assert_eq!(a.recently_deleted().unwrap().len(), 1);
+
+    // And it can be purged now a second time.
+    assert_eq!(a.purge_now(&[t.id]).unwrap(), 1);
+    assert!(a.recently_deleted().unwrap().is_empty());
+}
+
+#[test]
 fn reopening_resumes_the_clock_and_refuses_newer_schemas() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("focusflow.db");

@@ -383,8 +383,11 @@ whatever tags the steps carry.
   on every device.
 - **Purge**: 30 days after the delete, counted from the time in the `deleted`
   clock so that every device purges the same items, a tombstone loses its
-  content and keeps only `id`, `deleted` and that clock (sync-design §4). There
-  is no "empty trash" and no "delete forever".
+  content and keeps only `id`, `deleted` and that clock (sync-design §4).
+- **Delete now**: rows picked in Recently deleted can be purged at once, after
+  a confirmation and with no undo. It purges what Restore would bring back
+  (the item and the descendants deleted with it), on every device
+  (sync-design §4). There is no "empty trash" for everything at once.
 - Folders, tags and perspectives are not in Recently deleted; undo and backups
   cover them.
 - Deleting a tag removes its links, never the tasks. Deleting a folder moves

@@ -288,6 +288,8 @@ impl TagField {
             return;
         };
         let target = self.target;
+        // Out of the Tags view's reach or not, it stays until the user leaves.
+        app.keep_in_view([task]);
         match choice {
             Choice::Existing(tag) => {
                 app.act(|m| target.add(m, task, tag));
@@ -316,6 +318,7 @@ impl TagField {
             if let Some(task) = Self::task(&app) {
                 // After the click returns: the edit rebuilds the chips.
                 glib::idle_add_local_full(glib::Priority::HIGH, move || {
+                    app.keep_in_view([task]);
                     app.act(|m| target.remove(m, task, tag));
                     glib::ControlFlow::Break
                 });

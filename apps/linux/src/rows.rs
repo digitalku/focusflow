@@ -74,6 +74,9 @@ pub struct TaskRow {
     /// What the row shows when it is open, and the note.
     pub open: OpenFields,
     pub note: String,
+    /// Kept in the list only until the user leaves it (moved to another
+    /// project, say): shown faded.
+    pub leaving: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -264,7 +267,6 @@ pub fn task_row(
                 due: due.map(|d| (d, short_date(d, today))),
                 dates_follow: follows,
                 repeat: t.repeat.filter(|_| top),
-                can_repeat: top,
                 project: top.then(|| {
                     m.project_of(id)
                         .map_or_else(|| "Inbox".to_string(), |p| p.title.clone())
@@ -273,6 +275,7 @@ pub fn task_row(
             }
         },
         note: t.note.clone(),
+        leaving: false,
     })
 }
 
@@ -381,7 +384,7 @@ mod gate {
 pub use gate::OpenGate;
 
 /// The widget for `row`. A task row opens while `item` is selected, as in
-/// OmniFocus: its dates, repeat, project, tags and note show under the
+/// OmniFocus: its dates, project, tags and note show under the
 /// title, to edit there (see `openrow`).
 pub fn make_widget(row: &RowData, act: Act, item: &gtk::ListItem, gate: &OpenGate) -> gtk::Widget {
     let line = gtk::Box::new(gtk::Orientation::Horizontal, 8);
@@ -518,6 +521,10 @@ fn task_widget(t: &TaskRow, act: &Act, item: &gtk::ListItem, gate: &OpenGate) ->
         });
     }
     grid.attach(&check, 1, 0, 1, 1);
+    // The whole row fades, the open part with it.
+    if t.leaving {
+        grid.add_css_class("ff-leaving");
+    }
 
     let line = gtk::Box::new(gtk::Orientation::Horizontal, 8);
     line.set_hexpand(true);
@@ -612,6 +619,11 @@ fn task_widget(t: &TaskRow, act: &Act, item: &gtk::ListItem, gate: &OpenGate) ->
         f.set_tooltip_text(Some("Flagged"));
         line.append(&f);
         closed_only.push(f.upcast());
+    }
+    if t.leaving {
+        line.set_tooltip_text(Some(
+            "No longer belongs here: it goes when you leave this view",
+        ));
     }
     grid.attach(&line, 2, 0, 1, 1);
 

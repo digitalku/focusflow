@@ -1,7 +1,7 @@
 //! The column beside the Projects list, as in OmniFocus: the folders and
 //! projects still to do, with New Project and New Folder at its foot.
-//! Picking one shows only what is inside it in the list, always open;
-//! clicking it again shows every project again. It follows the focus.
+//! Picking one shows only what is inside it in the list, always open; with
+//! none picked the list is empty. It follows the focus.
 
 use std::rc::Rc;
 
@@ -45,7 +45,7 @@ fn icon_of(line: &TreeLine) -> (&'static str, &'static str) {
 impl App {
     /// Show the column in Projects (not while searching) and bring it up
     /// to date. Called before the list is built, since a folder or project
-    /// that is gone from it puts the list back to all projects.
+    /// that is gone from it leaves the list empty.
     pub(super) fn update_project_column(&self, nav: Nav, searching: bool) {
         let show = nav == Nav::Perspective(Perspective::Projects) && !searching;
         self.ui.project_pane.set_visible(show);
@@ -89,18 +89,7 @@ impl App {
             .borrow()
             .get(index as usize)
             .map(|l| l.item);
-        // The click that picked it also activates it: not a second click.
-        self.column_just_picked.set(true);
         self.set_project_scope(scope);
-    }
-
-    /// A row was clicked (or Enter pressed on it). A second click on the
-    /// picked row lets go of it: every project shows again.
-    pub(super) fn project_row_activated(self: &Rc<Self>) {
-        if self.column_just_picked.replace(false) {
-            return;
-        }
-        self.set_project_scope(None);
     }
 
     fn set_project_scope(self: &Rc<Self>, scope: Option<Focus>) {
@@ -109,6 +98,7 @@ impl App {
         }
         self.project_scope.set(scope);
         self.kept_in_view.borrow_mut().clear();
+        self.shown_view.take();
         self.refresh();
         if self.ui.list_store.n_items() > 0 {
             self.ui

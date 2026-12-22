@@ -25,7 +25,7 @@ use serde::de::DeserializeOwned;
 use serde_json::{Map, Value};
 use uuid::Uuid;
 
-pub use record::{DELETED, Kind, Record};
+pub use record::{DELETED, Kind, PURGED, Record};
 
 /// How long a tombstone keeps its content (domain-model §9).
 pub const RECENTLY_DELETED_MS: u64 = 30 * 24 * 60 * 60 * 1000;
@@ -179,8 +179,8 @@ impl Store {
         insert: impl Fn(&mut Snapshot, E),
     ) -> Result<()> {
         for rec in self.records(E::KIND)? {
-            if rec.is_deleted() && rec.fields.len() == 1 {
-                continue; // purged
+            if rec.is_purged() {
+                continue;
             }
             let mut obj = rec.fields.clone();
             obj.insert("id".into(), Value::String(rec.id.to_string()));
@@ -342,6 +342,34 @@ impl Store {
         Ok(n)
     }
 
+    /// Purge these deleted tasks now, without waiting 30 days ("Delete now"
+    /// in Recently deleted), as one local change that syncs out so every
+    /// device purges them. Live tasks are left alone. Returns how many were
+    /// purged.
+    pub fn purge_now(&mut self, ids: &[Uuid]) -> Result<usize> {
+        let clock = self.clock.tick((self.wall)());
+        let tx = self.conn.transaction()?;
+        let mut n = 0;
+        for &id in ids {
+            let Some(mut rec) = get_record(&tx, Kind::Task, id)? else {
+                continue;
+            };
+            if !rec.is_deleted() {
+                continue;
+            }
+            // Not `set`: the flag may be there already from an older delete,
+            // and it is the new clock that makes it count.
+            rec.fields.insert(PURGED.to_owned(), Value::Bool(true));
+            rec.clocks.insert(PURGED.to_owned(), clock);
+            rec.purge();
+            put_record(&tx, &rec)?;
+            n += 1;
+        }
+        meta_set(&tx, "last_hlc", &clock.to_string())?;
+        tx.commit()?;
+        Ok(n)
+    }
+
     // -----------------------------------------------------------------------
     // Recently deleted (domain-model §9)
 
@@ -368,6 +396,9 @@ impl Store {
             let Some(deleted) = rec.deleted_clock() else {
                 continue;
             };
+            if rec.is_purged() || rec.purge_asked() {
+                continue;
+            }
             let parent = parent_id(&rec)
                 .map(|p| get_record(&self.conn, Kind::Task, p))
                 .transpose()?
@@ -625,13 +656,19 @@ fn cutoff(wall_ms: u64) -> String {
     format!("{:014}", wall_ms.saturating_sub(RECENTLY_DELETED_MS))
 }
 
+/// Purge tombstones older than 30 days and those asked to go now. Runs after
+/// every merge, so content merged in from a device that has not purged yet
+/// is dropped again.
 fn purge_in(tx: &Transaction<'_>, wall_ms: u64) -> Result<usize> {
+    let cutoff = cutoff(wall_ms);
     let ids: Vec<(String, String)> = {
         let mut stmt = tx.prepare(
             "SELECT kind, id FROM records
-             WHERE deleted = 1 AND deleted_clock < ?1 AND fields <> '{\"deleted\":true}'",
+             WHERE deleted = 1
+               AND (deleted_clock < ?1 OR json_extract(fields, '$.purged') = 1)
+               AND fields <> '{\"deleted\":true}'",
         )?;
-        stmt.query_map([cutoff(wall_ms)], |r| Ok((r.get(0)?, r.get(1)?)))?
+        stmt.query_map([&cutoff], |r| Ok((r.get(0)?, r.get(1)?)))?
             .collect::<rusqlite::Result<_>>()?
     };
     let mut n = 0;
@@ -642,6 +679,7 @@ fn purge_in(tx: &Transaction<'_>, wall_ms: u64) -> Result<usize> {
             reason,
         })?;
         if let Some(mut rec) = get_record(tx, kind, parse_id(kind.as_str(), &id)?)?
+            && (rec.purge_asked() || rec.deleted_clock().is_some_and(|c| c.to_string() < cutoff))
             && rec.purge()
         {
             put_record(tx, &rec)?;

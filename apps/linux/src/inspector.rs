@@ -13,6 +13,7 @@ use focusflow_core::model::{
 use gtk::{gdk, glib};
 use uuid::Uuid;
 
+use crate::openrow::{repeat_popover, repeat_summary};
 use crate::rows::{short_date, valid_color};
 use crate::tagfield::{TagField, Target};
 use crate::window::{App, Selection};
@@ -86,7 +87,9 @@ impl DateRow {
     pub(crate) fn new(title: &str) -> Self {
         let row = adw::ActionRow::builder().title(title).build();
         let calendar = gtk::Calendar::new();
-        let popover = gtk::Popover::builder().child(&calendar).build();
+        let popover = gtk::Popover::builder()
+            .child(&crate::openrow::date_body(&calendar))
+            .build();
         let menu = gtk::MenuButton::builder()
             .icon_name("x-office-calendar-symbolic")
             .popover(&popover)
@@ -223,6 +226,9 @@ pub struct Inspector {
     waiting: gtk::ToggleButton,
     start: DateRow,
     due: DateRow,
+    /// Repeat: its rule in words, and a popover made afresh as it opens.
+    repeat: adw::ActionRow,
+    repeat_menu: gtk::MenuButton,
     energy: adw::ComboRow,
     sequential: adw::SwitchRow,
     complete_with_children: adw::SwitchRow,
@@ -267,6 +273,7 @@ pub struct Inspector {
     restore_box: gtk::Box,
     restore_heading: gtk::Label,
     restore_button: gtk::Button,
+    purge_button: gtk::Button,
     deleted: RefCell<Vec<Uuid>>,
 
     current: Cell<Option<Selection>>,
@@ -327,6 +334,15 @@ impl Inspector {
         let flagged = adw::SwitchRow::builder().title("Flagged").build();
         let start = DateRow::new("Start");
         let due = DateRow::new("Due");
+        let repeat = adw::ActionRow::builder().title("Repeat").build();
+        let repeat_menu = gtk::MenuButton::builder()
+            .icon_name("media-playlist-repeat-symbolic")
+            .valign(gtk::Align::Center)
+            .tooltip_text("Change how it repeats")
+            .build();
+        repeat_menu.add_css_class("flat");
+        repeat.add_suffix(&repeat_menu);
+        repeat.set_activatable_widget(Some(&repeat_menu));
         let energy = adw::ComboRow::builder()
             .title("Energy")
             .model(&strings(&["Not set", "Low", "Medium", "High"]))
@@ -348,6 +364,7 @@ impl Inspector {
             flagged.upcast_ref(),
             start.row.upcast_ref(),
             due.row.upcast_ref(),
+            repeat.upcast_ref(),
             energy.upcast_ref(),
             sequential.upcast_ref(),
             complete_with_children.upcast_ref(),
@@ -470,7 +487,7 @@ impl Inspector {
         restore_heading.set_xalign(0.0);
         restore_heading.add_css_class("title-3");
         let restore_hint = gtk::Label::builder()
-            .label("Deleted tasks are kept 30 days, then removed for good. Restoring brings back their subtasks too, where they were.")
+            .label("Deleted tasks are kept 30 days, then removed for good. Restoring brings back their subtasks too, where they were. Delete Now removes them at once, with no undo.")
             .wrap(true)
             .xalign(0.0)
             .build();
@@ -481,10 +498,19 @@ impl Inspector {
             .build();
         restore_button.add_css_class("suggested-action");
         restore_button.add_css_class("pill");
+        let purge_button = gtk::Button::builder()
+            .label("Delete Now")
+            .tooltip_text("Remove for good, on every device (Delete)")
+            .build();
+        purge_button.add_css_class("destructive-action");
+        purge_button.add_css_class("pill");
+        let restore_buttons = gtk::Box::new(gtk::Orientation::Horizontal, 12);
+        restore_buttons.append(&restore_button);
+        restore_buttons.append(&purge_button);
         let restore_box = gtk::Box::new(gtk::Orientation::Vertical, 18);
         restore_box.append(&restore_heading);
         restore_box.append(&restore_hint);
-        restore_box.append(&restore_button);
+        restore_box.append(&restore_buttons);
         restore_box.set_visible(false);
         content.append(&restore_box);
         // Shown when nothing is selected: the inspector stays open.
@@ -522,6 +548,8 @@ impl Inspector {
             waiting,
             start,
             due,
+            repeat,
+            repeat_menu,
             energy,
             sequential,
             complete_with_children,
@@ -558,6 +586,7 @@ impl Inspector {
             restore_box,
             restore_heading,
             restore_button,
+            purge_button,
             deleted: RefCell::new(Vec::new()),
             current: Cell::new(None),
             loading: Cell::new(false),
@@ -595,6 +624,10 @@ impl Inspector {
         self.restore_button.set_label(&match ids.len() {
             1 => "Restore".to_string(),
             n => format!("Restore {n} tasks"),
+        });
+        self.purge_button.set_label(&match ids.len() {
+            1 => "Delete Now".to_string(),
+            n => format!("Delete {n} Now"),
         });
         *self.deleted.borrow_mut() = ids;
         self.show_page(&self.restore_box);
@@ -742,6 +775,13 @@ impl Inspector {
         };
         self.start.show(start, m.today, follows);
         self.due.show(due, m.today, follows);
+        let may_repeat = focusflow_core::repeat::may_repeat(&m.snap, t);
+        self.repeat.set_visible(may_repeat);
+        self.repeat
+            .set_subtitle(&match t.repeat.filter(|_| may_repeat) {
+                Some(r) => glib::markup_escape_text(&repeat_summary(&r, t.start_date)).to_string(),
+                None => "Never".to_string(),
+            });
         let energy = if follows.is_some() {
             s.effective_energy
         } else {
@@ -1031,13 +1071,19 @@ impl Inspector {
                     app.inspector.note_changed(&app);
                 }
             });
-            // Leaving the note saves it.
+            // Leaving the note saves it, once the focus has moved: saving
+            // redraws rows, and redrawing the row the focus is going to
+            // while GTK moves it there hangs GTK.
             let leave = gtk::EventControllerFocus::new();
             let w = Rc::downgrade(app);
             leave.connect_leave(move |_| {
-                if let Some(app) = w.upgrade() {
-                    app.inspector.flush(&app);
-                }
+                let w = w.clone();
+                glib::idle_add_local_full(glib::Priority::HIGH, move || {
+                    if let Some(app) = w.upgrade() {
+                        app.inspector.flush(&app);
+                    }
+                    glib::ControlFlow::Break
+                });
             });
             me.note.add_controller(leave);
             for entry in [&me.folder_name, &me.tag_name] {
@@ -1061,6 +1107,8 @@ impl Inspector {
                 .snap
                 .task(id)
                 .is_some_and(|t| t.is_project());
+            // Moved elsewhere, it stays in the list until the user leaves it.
+            app.keep_in_view([id]);
             if is_project {
                 app.act(|m| m.move_project(id, target));
             } else {
@@ -1071,6 +1119,7 @@ impl Inspector {
 
         let f = with_task(Rc::new(|app, id| {
             let on = app.inspector.project_switch.is_active();
+            app.keep_in_view([id]);
             app.act(|m| m.set_project(id, on));
         }));
         me.project_switch.connect_active_notify(move |_| f());
@@ -1121,6 +1170,31 @@ impl Inspector {
                 });
             }));
             row.clear.connect_clicked(move |_| f());
+        }
+
+        // The repeat popover is made as it opens, from the task as it is
+        // then; closing it saves a changed rule.
+        {
+            let w = Rc::downgrade(app);
+            me.repeat_menu.set_create_popup_func(move |menu| {
+                let Some(app) = w.upgrade() else { return };
+                let Some(Selection::Task(id)) = app.inspector.current.get() else {
+                    return;
+                };
+                let (rule, start) = {
+                    let m = app.model.borrow();
+                    let Some(t) = m.snap.task(id) else { return };
+                    (t.repeat, t.start_date)
+                };
+                let w = Rc::downgrade(&app);
+                menu.set_popover(Some(&repeat_popover(rule, start, move |r| {
+                    let Some(app) = w.upgrade() else { return };
+                    glib::idle_add_local_full(glib::Priority::HIGH, move || {
+                        app.edit_task(id, move |t| t.repeat = r);
+                        glib::ControlFlow::Break
+                    });
+                })));
+            });
         }
 
         let f = with_task(Rc::new(|app, id| {
@@ -1232,6 +1306,13 @@ impl Inspector {
             if let Some(app) = w.upgrade() {
                 let ids = app.inspector.deleted();
                 app.restore_deleted(ids);
+            }
+        });
+        let w = Rc::downgrade(app);
+        me.purge_button.connect_clicked(move |_| {
+            if let Some(app) = w.upgrade() {
+                let ids = app.inspector.deleted();
+                app.purge_deleted(ids);
             }
         });
     }
