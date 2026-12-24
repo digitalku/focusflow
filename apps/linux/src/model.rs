@@ -104,6 +104,8 @@ pub struct Model {
     pub skipped: usize,
     /// Used instead of the local date (tests).
     fixed_today: Option<NaiveDate>,
+    /// The session's edits, for undo and redo.
+    history: undo::History,
 }
 
 impl Model {
@@ -126,6 +128,7 @@ impl Model {
             settings: Settings::default(),
             skipped: 0,
             fixed_today,
+            history: undo::History::default(),
         };
         m.reload()?;
         Ok(m)
@@ -155,6 +158,7 @@ impl Model {
     /// Swap the store (a new device id), keeping nothing from the old one.
     pub fn replace_store(&mut self, store: Store) -> Result<()> {
         self.store = store;
+        self.forget_history();
         self.reload()
     }
 
@@ -656,51 +660,6 @@ impl Model {
         false
     }
 
-    /// Where an item sits now, as a spot `move_item` can put it back to:
-    /// after the one before it, before the one after it, or into its
-    /// project or folder. `None` for an Inbox action alone at the top, a
-    /// project or folder alone at the top, or a tag.
-    pub fn spot_of(&self, what: Item) -> Option<Spot> {
-        let (level, holder) = match what {
-            Item::Task(id) => {
-                let t = self.snap.task(id)?;
-                if t.is_project() {
-                    (
-                        self.folder_level(t.folder_id),
-                        t.folder_id.map(Item::Folder),
-                    )
-                } else {
-                    (self.task_level(t.parent_id), t.parent_id.map(Item::Task))
-                }
-            }
-            Item::Folder(id) => {
-                let f = self.snap.folder(id)?;
-                (
-                    self.folder_level(f.parent_id),
-                    f.parent_id.map(Item::Folder),
-                )
-            }
-            Item::Tag(_) => return None,
-        };
-        let item_of = |id: Uuid| {
-            if self.snap.folder(id).is_some() {
-                Item::Folder(id)
-            } else {
-                Item::Task(id)
-            }
-        };
-        let at = level
-            .iter()
-            .position(|(id, _)| Item::Task(*id) == what || Item::Folder(*id) == what)?;
-        if let Some((prev, _)) = at.checked_sub(1).and_then(|i| level.get(i)) {
-            return Some(Spot::After(item_of(*prev)));
-        }
-        if let Some((next, _)) = level.get(at + 1) {
-            return Some(Spot::Before(item_of(*next)));
-        }
-        holder.map(Spot::Into)
-    }
-
     /// Move a task, project or folder next to or into the item of a row
     /// (drag and drop, indent, outdent). Returns whether anything changed.
     pub fn move_item(&mut self, what: Item, spot: Spot) -> Result<bool> {
@@ -899,6 +858,45 @@ impl Model {
         self.reload()
     }
 
+    /// How many projects are in a folder or the folders in it: those still
+    /// to do, and those completed or dropped.
+    pub fn projects_inside(&self, folder: Uuid) -> (usize, usize) {
+        let mut folders = vec![folder];
+        let mut i = 0;
+        while i < folders.len() {
+            let parent = folders[i];
+            let inner: Vec<Uuid> = self
+                .snap
+                .folders
+                .values()
+                .filter(|f| !f.deleted && f.parent_id == Some(parent) && !folders.contains(&f.id))
+                .map(|f| f.id)
+                .collect();
+            folders.extend(inner);
+            i += 1;
+        }
+        let (open, done): (Vec<&Task>, Vec<&Task>) = self
+            .snap
+            .live_tasks()
+            .filter(|t| t.is_project() && t.folder_id.is_some_and(|f| folders.contains(&f)))
+            .partition(|t| t.is_open());
+        (open.len(), done.len())
+    }
+
+    /// How many live tasks are inside these, at any depth.
+    pub fn count_inside(&self, ids: &[Uuid]) -> usize {
+        let mut seen: HashSet<Uuid> = ids.iter().copied().collect();
+        let mut todo = ids.to_vec();
+        while let Some(id) = todo.pop() {
+            for &c in self.index.children(id) {
+                if seen.insert(c) {
+                    todo.push(c);
+                }
+            }
+        }
+        seen.len() - ids.len()
+    }
+
     /// Delete a task and its subtree (to Recently deleted).
     pub fn delete(&mut self, id: Uuid) -> Result<()> {
         let c = ops::delete_task(&mut self.snap, id)?;
@@ -963,17 +961,6 @@ impl Model {
         self.store.write(&projects.iter().collect::<Vec<_>>())?;
         self.store.write(&folders.iter().collect::<Vec<_>>())?;
         self.reload()
-    }
-
-    /// Mark a project reviewed today; the next review follows its interval.
-    pub fn mark_reviewed(&mut self, id: Uuid) -> Result<bool> {
-        let today = self.today;
-        self.edit_task(id, |t| {
-            if let Some(p) = &mut t.project {
-                p.last_reviewed_at = Some(today);
-                p.next_review_at = p.review_every.map(|r| r.add_to(today));
-            }
-        })
     }
 
     /// Turn an action into a project or back. Only a task at the top level
@@ -1259,7 +1246,9 @@ impl Model {
 }
 
 mod bulk;
+mod undo;
 pub use bulk::Status as BulkStatus;
+pub use undo::Undone;
 
 #[cfg(test)]
 mod tests;

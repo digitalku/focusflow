@@ -207,6 +207,18 @@ pub(super) fn attach_column(app: &Rc<App>) {
         true
     });
     list.add_controller(target);
+
+    // Right click: the menu of that folder or project.
+    let click = gtk::GestureClick::new();
+    click.set_button(gdk::BUTTON_SECONDARY);
+    let weak = Rc::downgrade(app);
+    click.connect_pressed(move |gesture, _, x, y| {
+        if let Some(me) = weak.upgrade() {
+            gesture.set_state(gtk::EventSequenceState::Claimed);
+            me.show_column_menu(x, y);
+        }
+    });
+    list.add_controller(click);
 }
 
 /// What follows the pointer while a row is dragged: its name.
@@ -746,13 +758,9 @@ impl App {
         }
         match self.inspector.current() {
             Some(Selection::Task(id)) => {
-                self.move_selection(1);
-                self.delete_task(id);
+                self.delete_tasks(vec![id]);
             }
-            Some(Selection::Folder(id)) => {
-                self.inspector.discard_text();
-                self.act(|m| m.delete_folder(id));
-            }
+            Some(Selection::Folder(id)) => self.delete_folder(id),
             Some(Selection::Tag(id)) => self.delete_tag(id),
             None => {}
         }

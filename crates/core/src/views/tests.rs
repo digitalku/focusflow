@@ -261,20 +261,6 @@ fn no_date_skips_anything_with_an_effective_date() {
 }
 
 #[test]
-fn review_lists_projects_due_for_review() {
-    let mut k = Kit::new();
-    let due = k.project("Due", ProjectType::Parallel);
-    k.t(due).project.as_mut().unwrap().next_review_at = Some(today());
-    let later = k.project("Later", ProjectType::Parallel);
-    k.t(later).project.as_mut().unwrap().next_review_at = Some(d(2026, 12, 20));
-    let done = k.project("Done", ProjectType::Parallel);
-    k.t(done).project.as_mut().unwrap().next_review_at = Some(d(2026, 12, 1));
-    k.t(done).status = TaskStatus::Completed;
-    k.action(Some(due), "Step");
-    assert_eq!(show(&k, Perspective::Review, NONE), ["Due"]);
-}
-
-#[test]
 fn completed_is_newest_first_and_skips_archived() {
     let mut k = Kit::new();
     let a = k.action(None, "First done");

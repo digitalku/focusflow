@@ -24,7 +24,7 @@ use gtk::{gdk, gio, glib};
 use uuid::Uuid;
 
 use crate::inspector::Inspector;
-use crate::model::{Model, ModelError, Place, Spot};
+use crate::model::{Model, ModelError, Place, Spot, Undone};
 use crate::openrow::{Edit, Target};
 use crate::paths::Paths;
 use crate::rows::{self, RowAction, RowData};
@@ -66,7 +66,7 @@ pub enum Selection {
 
 /// The perspectives in the rail: what it opens, its title, icon, the
 /// short label under the icon, and its color (CSS `ff-rail-<color>`).
-const NAV: [(Nav, &str, &str, &str, &str); 9] = [
+const NAV: [(Nav, &str, &str, &str, &str); 8] = [
     (
         Nav::Perspective(Perspective::Inbox),
         "Inbox",
@@ -110,13 +110,6 @@ const NAV: [(Nav, &str, &str, &str, &str); 9] = [
         "nodate",
     ),
     (
-        Nav::Perspective(Perspective::Review),
-        "Review",
-        "document-open-recent-symbolic",
-        "Review",
-        "review",
-    ),
-    (
         Nav::Perspective(Perspective::Completed),
         "Completed",
         "object-select-symbolic",
@@ -148,6 +141,8 @@ pub struct Ui {
     /// Whether a selected task row opens: only when it is selected alone.
     open_gate: rows::OpenGate,
     list_view: gtk::ListView,
+    /// The list's row holders, which GTK makes as needed and reuses.
+    list_items: Rc<RefCell<Vec<glib::WeakRef<gtk::ListItem>>>>,
     list_scroll: gtk::ScrolledWindow,
     /// Over the list: the line that shows where a dragged row will land.
     drop_overlay: gtk::Overlay,
@@ -167,6 +162,7 @@ pub struct Ui {
     sync_button: gtk::Button,
     banner: adw::Banner,
     focus_banner: adw::Banner,
+    focus_button: gtk::ToggleButton,
 }
 
 pub struct App {
@@ -224,6 +220,25 @@ pub struct App {
     project_scope: Cell<Option<Focus>>,
     project_lines: RefCell<Vec<crate::model::TreeLine>>,
     filling_column: Cell<bool>,
+}
+
+/// The list row with the focus.
+struct FocusedRow {
+    index: usize,
+    /// Whether any of it shows.
+    in_sight: bool,
+    /// The row itself has the focus, not something in it.
+    itself: bool,
+    row: gtk::Widget,
+}
+
+/// Whether two rows show the same item, whatever changed about it. Other
+/// rows (headers, the new-task row) must be equal.
+fn same_row(a: &RowData, b: &RowData) -> bool {
+    match (multi::selection_of(a), multi::selection_of(b)) {
+        (Some(x), Some(y)) => x == y,
+        _ => a == b,
+    }
 }
 
 impl App {
@@ -315,7 +330,21 @@ impl App {
         self: &Rc<Self>,
         f: impl FnOnce(&mut Model) -> Result<T, ModelError>,
     ) -> Option<T> {
-        let result = f(&mut self.model.borrow_mut());
+        self.act_step(f).map(|(v, _)| v)
+    }
+
+    /// [`Self::act`], with the id of the undo step it made (none when
+    /// nothing changed), for a toast's Undo button.
+    pub fn act_step<T>(
+        self: &Rc<Self>,
+        f: impl FnOnce(&mut Model) -> Result<T, ModelError>,
+    ) -> Option<(T, Option<u64>)> {
+        let result = self.model.borrow_mut().recorded(f);
+        self.finish(result)
+    }
+
+    /// After a change to the model: redraw, or tell what went wrong.
+    fn finish<T>(self: &Rc<Self>, result: Result<T, ModelError>) -> Option<T> {
         match result {
             Ok(v) => {
                 self.changed();
@@ -328,6 +357,83 @@ impl App {
                 self.refresh();
                 None
             }
+        }
+    }
+
+    /// Ctrl+Z, and Ctrl+Shift+Z for redo.
+    fn undo(self: &Rc<Self>, redo: bool) {
+        if self.ui.window.visible_dialog().is_some() {
+            return;
+        }
+        // A toast about an earlier change would hold this one's back.
+        self.ui.toasts.dismiss_all();
+        // Text not saved yet is the last edit.
+        self.inspector.flush(self);
+        let result = if redo {
+            self.model.borrow_mut().redo()
+        } else {
+            self.model.borrow_mut().undo()
+        };
+        match self.finish(result) {
+            Some(Some(done)) => {
+                self.show_undone(&done);
+                let word = if redo { "Redone" } else { "Undone" };
+                self.toast_plain(&format!("{word}: {}", done.what));
+            }
+            Some(None) => self.toast(if redo {
+                "Nothing to redo"
+            } else {
+                "Nothing to undo"
+            }),
+            None => {}
+        }
+    }
+
+    /// A toast's Undo button: take back that edit, unless Ctrl+Z did.
+    fn undo_step(self: &Rc<Self>, step: u64) {
+        let result = self.model.borrow_mut().undo_step(step);
+        if let Some(Some(done)) = self.finish(result) {
+            self.show_undone(&done);
+        }
+    }
+
+    /// Select what an undo brought back or changed, where the list shows it.
+    fn show_undone(self: &Rc<Self>, done: &Undone) {
+        let sel = match done.item {
+            Some(Item::Task(id)) => Selection::Task(id),
+            Some(Item::Folder(id)) => Selection::Folder(id),
+            Some(Item::Tag(id)) => Selection::Tag(id),
+            None => return,
+        };
+        if self.index_of(sel).is_some() {
+            self.select(sel);
+        } else if self.nav.get() == Nav::Perspective(Perspective::Projects)
+            && let Some(Item::Task(id) | Item::Folder(id)) = done.item
+        {
+            // A project or folder of the column beside the list.
+            let line = self
+                .project_lines
+                .borrow()
+                .iter()
+                .find(|l| l.item.id() == id)
+                .map(|l| l.item);
+            if let Some(scope) = line {
+                self.pick_in_column(scope);
+            }
+        }
+    }
+
+    /// A toast with names in it, which are no markup.
+    fn toast_plain(&self, text: &str) {
+        self.toast(&glib::markup_escape_text(text));
+    }
+
+    /// Add an Undo button for `step` to a toast.
+    fn offer_undo(self: &Rc<Self>, toast: &adw::Toast, step: Option<u64>) {
+        if let Some(step) = step {
+            toast.set_button_label(Some("Undo"));
+            let me = self.clone();
+            toast.connect_button_clicked(move |_| me.undo_step(step));
         }
     }
 
@@ -401,7 +507,60 @@ impl App {
         dialog.present(Some(&self.ui.window));
     }
 
+    /// Delete a task; a project only after asking.
     pub fn delete_task(self: &Rc<Self>, id: Uuid) {
+        if self.any_project(&[id]) {
+            self.confirm_delete_projects(vec![id]);
+        } else {
+            self.delete_task_now(id);
+        }
+    }
+
+    /// Whether any of these tasks is a project.
+    fn any_project(&self, ids: &[Uuid]) -> bool {
+        let m = self.model.borrow();
+        ids.iter()
+            .any(|&id| m.snap.task(id).is_some_and(Task::is_project))
+    }
+
+    /// Ask before deleting projects: everything in them goes along.
+    fn confirm_delete_projects(self: &Rc<Self>, ids: Vec<Uuid>) {
+        let (heading, inside) = {
+            let m = self.model.borrow();
+            let heading = match ids.as_slice() {
+                [one] => {
+                    let name = m.snap.task(*one).map_or("", |t| t.title.as_str());
+                    format!("Delete project “{name}”?")
+                }
+                _ => format!("Delete {} projects?", ids.len()),
+            };
+            (heading, m.count_inside(&ids))
+        };
+        let kept = "You can undo this, or restore it from Recently deleted for 30 days.";
+        let body = match inside {
+            0 => format!("There are no actions in it. {kept}"),
+            1 => format!("The 1 action in it is deleted too. {kept}"),
+            n => format!("The {n} actions in it are deleted too. {kept}"),
+        };
+        let dialog = adw::AlertDialog::new(Some(&heading), Some(&body));
+        dialog.add_response("cancel", "Cancel");
+        dialog.add_response("delete", "Delete");
+        dialog.set_response_appearance("delete", adw::ResponseAppearance::Destructive);
+        dialog.set_default_response(Some("cancel"));
+        dialog.set_close_response("cancel");
+        let me = self.clone();
+        dialog.connect_response(None, move |_, response| {
+            if response == "delete" {
+                match ids.as_slice() {
+                    [one] => me.delete_task_now(*one),
+                    _ => me.delete_tasks_now(&ids),
+                }
+            }
+        });
+        dialog.present(Some(&self.ui.window));
+    }
+
+    fn delete_task_now(self: &Rc<Self>, id: Uuid) {
         let title = self
             .model
             .borrow()
@@ -409,15 +568,50 @@ impl App {
             .task(id)
             .map(|t| t.title.clone())
             .unwrap_or_default();
-        if self.act(|m| m.delete(id)).is_none() {
+        let Some((_, step)) = self.act_step(|m| m.delete(id)) else {
+            return;
+        };
+        let toast = adw::Toast::new(&glib::markup_escape_text(&format!("Deleted “{title}”")));
+        self.offer_undo(&toast, step);
+        self.ui.toasts.add_toast(toast);
+    }
+
+    /// Delete a folder, unless there are projects in it. Folders in it move
+    /// up one level.
+    pub fn delete_folder(self: &Rc<Self>, id: Uuid) {
+        let (name, (open, done)) = {
+            let m = self.model.borrow();
+            let Some(f) = m.snap.folder(id) else { return };
+            (f.name.clone(), m.projects_inside(id))
+        };
+        if open + done > 0 {
+            let count = match open + done {
+                1 => "There is still 1 project in it".to_string(),
+                n => format!("There are still {n} projects in it"),
+            };
+            // The column does not list those, so say that they are there.
+            let hidden = match done {
+                0 => String::new(),
+                n => format!(" ({n} completed or dropped; show them with the view options)"),
+            };
+            let dialog = adw::AlertDialog::new(
+                Some(&format!("Cannot delete folder “{name}”")),
+                Some(&format!(
+                    "{count}{hidden}. Move or delete what is in the folder first."
+                )),
+            );
+            dialog.add_response("ok", "OK");
+            dialog.present(Some(&self.ui.window));
             return;
         }
-        let toast = adw::Toast::new(&format!("Deleted “{title}”"));
-        toast.set_button_label(Some("Undo"));
-        let me = self.clone();
-        toast.connect_button_clicked(move |_| {
-            me.act(|m| m.restore(id));
-        });
+        self.inspector.discard_text();
+        let Some((_, step)) = self.act_step(|m| m.delete_folder(id)) else {
+            return;
+        };
+        let toast = adw::Toast::new(&glib::markup_escape_text(&format!(
+            "Deleted folder “{name}”"
+        )));
+        self.offer_undo(&toast, step);
         self.ui.toasts.add_toast(toast);
     }
 
@@ -538,14 +732,23 @@ impl App {
 
     /// Move an item from a drag and drop, or a menu.
     pub fn move_item(self: &Rc<Self>, what: Item, spot: Spot) {
-        let back = self.model.borrow().spot_of(what);
-        if self.move_quietly(what, spot) {
-            self.toast_moved(what, back);
+        let Some((true, step)) = self.act_step(|m| m.move_item(what, spot)) else {
+            return;
+        };
+        if let Spot::Into(Item::Task(p) | Item::Folder(p)) = spot {
+            self.collapsed.borrow_mut().remove(&p);
+            self.refresh();
         }
+        self.select(match what {
+            Item::Task(id) => Selection::Task(id),
+            Item::Folder(id) => Selection::Folder(id),
+            Item::Tag(id) => Selection::Tag(id),
+        });
+        self.toast_moved(what, step);
     }
 
-    /// "Moved …", with Undo when there is a place to go back to.
-    fn toast_moved(self: &Rc<Self>, what: Item, back: Option<Spot>) {
+    /// "Moved …", with Undo.
+    fn toast_moved(self: &Rc<Self>, what: Item, step: Option<u64>) {
         let name = {
             let m = self.model.borrow();
             match what {
@@ -556,33 +759,8 @@ impl App {
             .unwrap_or_default()
         };
         let toast = adw::Toast::new(&glib::markup_escape_text(&format!("Moved “{name}”")));
-        if let Some(back) = back {
-            toast.set_button_label(Some("Undo"));
-            let me = self.clone();
-            toast.connect_button_clicked(move |_| {
-                me.move_quietly(what, back);
-            });
-        }
+        self.offer_undo(&toast, step);
         self.ui.toasts.add_toast(toast);
-    }
-
-    /// Move without a toast; whether it moved.
-    fn move_quietly(self: &Rc<Self>, what: Item, spot: Spot) -> bool {
-        if self.act(|m| m.move_item(what, spot)) == Some(true) {
-            if let Spot::Into(Item::Task(p) | Item::Folder(p)) = spot {
-                self.collapsed.borrow_mut().remove(&p);
-                self.refresh();
-            }
-            let sel = match what {
-                Item::Task(id) => Selection::Task(id),
-                Item::Folder(id) => Selection::Folder(id),
-                Item::Tag(id) => Selection::Tag(id),
-            };
-            self.select(sel);
-            true
-        } else {
-            false
-        }
     }
 
     fn ask_name(self: &Rc<Self>, heading: &str, then: impl Fn(&Rc<Self>, String) + 'static) {
@@ -731,10 +909,15 @@ impl App {
     }
 
     /// What Focus would narrow to from the selection: a folder, a project,
-    /// or the project of the selected action.
+    /// or the project of the selected action. In Projects with nothing
+    /// selected in the list: what is picked in the column.
     fn focus_target(&self) -> Option<Focus> {
         let m = self.model.borrow();
-        match self.inspector.current()? {
+        let Some(current) = self.inspector.current() else {
+            let projects = self.nav.get() == Nav::Perspective(Perspective::Projects);
+            return self.project_scope.get().filter(|_| projects);
+        };
+        match current {
             Selection::Folder(id) => Focus::of(&m.snap, id),
             Selection::Task(id) => {
                 let s = m.computed.get(id)?;
@@ -758,7 +941,19 @@ impl App {
         }
     }
 
-    fn set_focus(self: &Rc<Self>, focus: Option<Focus>) {
+    /// The Focus button: unfocus while there is a focus, or focus on the
+    /// selection.
+    fn focus_button_clicked(self: &Rc<Self>) {
+        if self.focus.get().is_some() {
+            self.set_focus(None);
+        } else {
+            self.toggle_focus();
+            // Lit only when there was something to focus on.
+            self.update_focus_ui(self.nav.get());
+        }
+    }
+
+    pub(crate) fn set_focus(self: &Rc<Self>, focus: Option<Focus>) {
         self.focus.set(focus);
         self.save_view_state(|s| viewstate::save_focus(s, focus.map(Focus::id)));
         self.refresh();
@@ -787,6 +982,13 @@ impl App {
             self.focus.set(None);
             self.save_view_state(|s| viewstate::save_focus(s, None));
         }
+        let button = &self.ui.focus_button;
+        button.set_active(self.focus.get().is_some());
+        button.set_tooltip_text(Some(if self.focus.get().is_some() {
+            "Unfocus: show everything again (Ctrl+Shift+F)"
+        } else {
+            "Focus: show only the selected project or folder (Ctrl+Shift+F)"
+        }));
         let Some(focus) = self.focus.get() else {
             self.ui.focus_banner.set_revealed(false);
             return;
@@ -828,6 +1030,16 @@ impl App {
         }
         // Picking the perspective already shown still ends a search.
         self.nav_changed(nav);
+    }
+
+    /// Ctrl+F: open the search bar, or go back to its text.
+    fn open_search(&self) {
+        if self.ui.window.visible_dialog().is_some() {
+            return;
+        }
+        self.ui.search_bar.set_search_mode(true);
+        self.ui.search_entry.grab_focus();
+        self.ui.search_entry.select_region(0, -1);
     }
 
     /// Close the search bar and drop its query. Returns whether there was a
@@ -1041,15 +1253,16 @@ impl App {
         })
     }
 
-    /// Replace only the rows that changed, so the list keeps its scroll
-    /// position and focus.
-    fn set_rows(&self, new: Vec<RowData>) {
+    /// Bring the list to `new`, so that it keeps its scroll position and
+    /// focus: an item still in its place is drawn again in the row it has,
+    /// and only rows that come or go are put in or taken out.
+    fn set_rows(self: &Rc<Self>, new: Vec<RowData>) {
         let old = self.rows.replace(new);
-        let new = self.rows.borrow();
+        let new = self.rows.borrow().clone();
         let prefix = old
             .iter()
             .zip(new.iter())
-            .take_while(|(a, b)| a == b)
+            .take_while(|(a, b)| same_row(a, b))
             .count();
         let max_suffix = old.len().min(new.len()) - prefix;
         let suffix = old
@@ -1057,21 +1270,155 @@ impl App {
             .rev()
             .zip(new.iter().rev())
             .take(max_suffix)
-            .take_while(|(a, b)| a == b)
+            .take_while(|(a, b)| same_row(a, b))
             .count();
         let removed = old.len() - prefix - suffix;
         let added: Vec<glib::BoxedAnyObject> = new[prefix..new.len() - suffix]
             .iter()
             .map(|r| glib::BoxedAnyObject::new(r.clone()))
             .collect();
-        if removed == 0 && added.is_empty() {
+        if removed > 0 || !added.is_empty() {
+            self.splice_rows(&old, &new, prefix, removed, &added);
+        }
+        let tail = new.len() - suffix;
+        let changed: Vec<usize> = (0..prefix)
+            .filter(|&i| old[i] != new[i])
+            .chain((tail..new.len()).filter(|&i| old[i + old.len() - new.len()] != new[i]))
+            .collect();
+        self.redraw_rows(&new, &changed);
+    }
+
+    fn splice_rows(
+        &self,
+        old: &[RowData],
+        new: &[RowData],
+        at: usize,
+        removed: usize,
+        added: &[glib::BoxedAnyObject],
+    ) {
+        // A row taken out while it has the focus hands it to the first row,
+        // and the list scrolls there. So take the focus off it first, and
+        // give it to the row that comes in its place.
+        let focused = self
+            .focused_row()
+            .filter(|f| (at..at + removed).contains(&f.index));
+        let back_to = focused.and_then(|f| {
+            if matches!(old[f.index], RowData::Draft { .. }) {
+                return None; // its entry takes the focus by itself
+            }
+            gtk::prelude::GtkWindowExt::set_focus(&self.ui.window, None::<&gtk::Widget>);
+            let drafting = new.iter().any(|r| matches!(r, RowData::Draft { .. }));
+            // Focusing a row scrolls to it: not when it was out of sight.
+            if !f.in_sight || drafting {
+                return None;
+            }
+            // The same item; when it is gone, the row now in its place.
+            new.iter()
+                .position(|r| same_row(r, &old[f.index]))
+                .or_else(|| new.len().checked_sub(1).map(|last| f.index.min(last)))
+        });
+        self.refreshing.set(true);
+        self.ui.list_store.splice(at as u32, removed as u32, added);
+        self.refreshing.set(false);
+        if let Some(i) = back_to {
+            self.ui
+                .list_view
+                .scroll_to(i as u32, gtk::ListScrollFlags::FOCUS, None);
+        }
+    }
+
+    /// Draw these rows again where they are.
+    fn redraw_rows(self: &Rc<Self>, new: &[RowData], changed: &[usize]) {
+        if changed.is_empty() {
             return;
         }
-        self.refreshing.set(true);
-        self.ui
-            .list_store
-            .splice(prefix as u32, removed as u32, &added);
-        self.refreshing.set(false);
+        for &i in changed {
+            if let Some(obj) = self
+                .ui
+                .list_store
+                .item(i as u32)
+                .and_downcast::<glib::BoxedAnyObject>()
+            {
+                obj.replace(new[i].clone());
+            }
+        }
+        // What has the focus inside such a row goes away: the row itself
+        // takes it, or nothing when that would scroll to it.
+        if let Some(f) = self.focused_row()
+            && !f.itself
+            && changed.contains(&f.index)
+        {
+            if f.in_sight {
+                f.row.grab_focus();
+            } else {
+                gtk::prelude::GtkWindowExt::set_focus(&self.ui.window, None::<&gtk::Widget>);
+            }
+        }
+        // Rows out of sight have no widget; they are drawn when they get one.
+        for item in self.list_items() {
+            if item.child().is_some() && changed.contains(&(item.position() as usize)) {
+                self.draw_row(&item);
+            }
+        }
+    }
+
+    /// Put the widget for its row in a list item.
+    fn draw_row(self: &Rc<Self>, item: &gtk::ListItem) {
+        let Some(obj) = item.item().and_downcast::<glib::BoxedAnyObject>() else {
+            return;
+        };
+        let row = obj.borrow::<RowData>();
+        item.set_selectable(!matches!(*row, RowData::Header(_) | RowData::Draft { .. }));
+        item.set_activatable(false);
+        let weak = Rc::downgrade(self);
+        let act: Rc<dyn Fn(RowAction)> = Rc::new(move |a| {
+            if let Some(me) = weak.upgrade() {
+                // Run after the click handler returns: the action rebuilds
+                // the row that holds the button.
+                glib::idle_add_local_once(move || me.row_action(a));
+            }
+        });
+        let widget = rows::make_widget(&row, act, item, &self.ui.open_gate);
+        // In a box as wide as the list: the row's indent is its margin,
+        // and a drop is also caught over the indent, where the pointer
+        // goes to take a row out of a group.
+        widget.set_hexpand(true);
+        let holder = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+        holder.append(&widget);
+        if matches!(*row, RowData::Draft { .. }) {
+            self.attach_draft(&widget);
+        }
+        rowctl::attach(self, holder.upcast_ref(), item, &row);
+        item.set_child(Some(&holder));
+    }
+
+    /// The list items GTK has made so far.
+    fn list_items(&self) -> Vec<gtk::ListItem> {
+        let items = self.ui.list_items.borrow();
+        items.iter().filter_map(|i| i.upgrade()).collect()
+    }
+
+    /// The row of the list that has the focus, or holds what has it.
+    fn focused_row(&self) -> Option<FocusedRow> {
+        let focus = gtk::prelude::GtkWindowExt::focus(&self.ui.window)?;
+        if !focus.is_ancestor(&self.ui.list_view) {
+            return None;
+        }
+        self.list_items().into_iter().find_map(|item| {
+            let row = item.child()?.parent()?;
+            let itself = row == focus;
+            if !itself && !focus.is_ancestor(&row) {
+                return None;
+            }
+            let bounds = row.compute_bounds(&self.ui.list_scroll)?;
+            let height = self.ui.list_scroll.height() as f32;
+            Some(FocusedRow {
+                index: item.position() as usize,
+                in_sight: bounds.y() + bounds.height() > 0.0 && bounds.y() < height,
+                itself,
+                row,
+            })
+        })
     }
 
     fn update_counts(&self) {
@@ -1079,10 +1426,7 @@ impl App {
         for (i, (nav, ..)) in NAV.iter().enumerate() {
             let n = match nav {
                 Nav::Perspective(
-                    p @ (Perspective::Inbox
-                    | Perspective::Flagged
-                    | Perspective::Review
-                    | Perspective::Forecast),
+                    p @ (Perspective::Inbox | Perspective::Flagged | Perspective::Forecast),
                 ) => {
                     let mut view = m.view(*p, Toggles::default());
                     if let Some(f) = self.focus_in(*nav) {
@@ -1488,7 +1832,11 @@ impl App {
             let mut sync = me.sync.borrow_mut();
             let mut model = me.model.borrow_mut();
             match choice {
-                Some(c) => sync.connect(&mut model, c),
+                Some(c) => {
+                    // It may swap this computer's data for the synced data.
+                    model.forget_history();
+                    sync.connect(&mut model, c)
+                }
                 None => sync.run(&mut model),
             }
         };
@@ -2054,7 +2402,7 @@ impl App {
                 "Ctrl+N",
                 "Quick Entry: a new task in the Inbox or a project",
             ),
-            ("/", "Search"),
+            ("Ctrl+F", "Search"),
             ("j / k", "Next / previous item"),
             ("x or Space", "Complete or mark incomplete"),
             ("f", "Flag or unflag"),
@@ -2075,11 +2423,12 @@ impl App {
                 "Delete",
                 "Delete (kept 30 days in Recently deleted; there, delete now)",
             ),
+            ("Ctrl+Z / Ctrl+Shift+Z", "Undo / redo the last change"),
             ("Ctrl+click / Shift+click", "Select several tasks"),
             ("Shift+↑ / Shift+↓", "Select more tasks"),
             ("Ctrl+A", "Select all the tasks shown"),
             ("Escape", "Close search, clear the selection"),
-            ("Ctrl+1 … Ctrl+9", "Go to a perspective"),
+            ("Ctrl+1 … Ctrl+8", "Go to a perspective"),
             ("#name in a new task", "Put an existing tag on it"),
             ("Ctrl+R", "Sync now"),
             ("Ctrl+,", "Preferences"),
@@ -2128,6 +2477,11 @@ impl App {
                 self.go(NAV[n as usize - 1].0);
                 return glib::Propagation::Stop;
             }
+            // Not an accelerator: in a text field these undo the typing.
+            if matches!(key, gdk::Key::z | gdk::Key::Z) && !self.typing() {
+                self.undo(state.contains(gdk::ModifierType::SHIFT_MASK));
+                return glib::Propagation::Stop;
+            }
             return glib::Propagation::Proceed;
         }
         if state.intersects(gdk::ModifierType::ALT_MASK | gdk::ModifierType::SUPER_MASK) {
@@ -2157,10 +2511,6 @@ impl App {
         match key {
             gdk::Key::n => self.start_draft(false),
             gdk::Key::N => self.start_draft(true),
-            gdk::Key::slash => {
-                self.ui.search_bar.set_search_mode(true);
-                self.ui.search_entry.grab_focus();
-            }
             gdk::Key::j => self.move_selection(1),
             gdk::Key::k => self.move_selection(-1),
             gdk::Key::x | gdk::Key::space => {
@@ -2276,6 +2626,16 @@ fn build_ui(app: &adw::Application) -> Ui {
     }
     let sidebar_header = adw::HeaderBar::new();
     let menu = gio::Menu::new();
+    let edits = gio::Menu::new();
+    for (label, action, accel) in [
+        ("_Undo", "win.undo", "<Control>z"),
+        ("Re_do", "win.redo", "<Control><Shift>z"),
+    ] {
+        let item = gio::MenuItem::new(Some(label), Some(action));
+        item.set_attribute_value("accel", Some(&accel.to_variant()));
+        edits.append_item(&item);
+    }
+    menu.append_section(None, &edits);
     let data = gio::Menu::new();
     data.append(Some("_Back Up…"), Some("app.back-up"));
     let restore = gio::Menu::new();
@@ -2329,6 +2689,10 @@ fn build_ui(app: &adw::Application) -> Ui {
         .action_name("win.new-task")
         .build();
     header.pack_start(&add_button);
+    let focus_button = gtk::ToggleButton::builder()
+        .icon_name("ff-focus-symbolic")
+        .build();
+    header.pack_start(&focus_button);
 
     // View options: what to show of each kind of hidden task.
     let option = |title: &str, choices: [(&str, &str); 3]| {
@@ -2416,7 +2780,7 @@ fn build_ui(app: &adw::Application) -> Ui {
 
     let search_button = gtk::ToggleButton::builder()
         .icon_name("edit-find-symbolic")
-        .tooltip_text("Search (/)")
+        .tooltip_text("Search (Ctrl+F)")
         .build();
     let sync_button = gtk::Button::builder()
         .icon_name("mail-send-receive-symbolic")
@@ -2605,6 +2969,7 @@ fn build_ui(app: &adw::Application) -> Ui {
         selection,
         open_gate: rows::OpenGate::default(),
         list_view,
+        list_items: Rc::default(),
         list_scroll,
         drop_overlay,
         drop_line,
@@ -2623,6 +2988,7 @@ fn build_ui(app: &adw::Application) -> Ui {
         sync_button,
         banner,
         focus_banner,
+        focus_button,
     }
 }
 
@@ -2654,40 +3020,21 @@ fn connect(app: &Rc<App>) {
     // Rows
     let factory = gtk::SignalListItemFactory::new();
     {
-        let weak = Rc::downgrade(app);
-        let act: Rc<dyn Fn(RowAction)> = Rc::new(move |a| {
-            if let Some(me) = weak.upgrade() {
-                // Run after the click handler returns: the action rebuilds
-                // the row that holds the button.
-                glib::idle_add_local_once(move || me.row_action(a));
+        let items = ui.list_items.clone();
+        factory.connect_setup(move |_, item| {
+            if let Some(item) = item.downcast_ref::<gtk::ListItem>() {
+                let mut items = items.borrow_mut();
+                items.retain(|i| i.upgrade().is_some());
+                items.push(item.downgrade());
             }
         });
+    }
+    {
         let weak = Rc::downgrade(app);
-        let gate = ui.open_gate.clone();
         factory.connect_bind(move |_, item| {
-            let Some(item) = item.downcast_ref::<gtk::ListItem>() else {
-                return;
-            };
-            let Some(obj) = item.item().and_downcast::<glib::BoxedAnyObject>() else {
-                return;
-            };
-            let row = obj.borrow::<RowData>();
-            item.set_selectable(!matches!(*row, RowData::Header(_) | RowData::Draft { .. }));
-            item.set_activatable(false);
-            let widget = rows::make_widget(&row, act.clone(), item, &gate);
-            // In a box as wide as the list: the row's indent is its margin,
-            // and a drop is also caught over the indent, where the pointer
-            // goes to take a row out of a group.
-            widget.set_hexpand(true);
-            let holder = gtk::Box::new(gtk::Orientation::Horizontal, 0);
-            holder.append(&widget);
-            if let Some(me) = weak.upgrade() {
-                if matches!(*row, RowData::Draft { .. }) {
-                    me.attach_draft(&widget);
-                }
-                rowctl::attach(&me, holder.upcast_ref(), item, &row);
+            if let (Some(me), Some(item)) = (weak.upgrade(), item.downcast_ref::<gtk::ListItem>()) {
+                me.draw_row(item);
             }
-            item.set_child(Some(&holder));
         });
         factory.connect_unbind(|_, item| {
             if let Some(item) = item.downcast_ref::<gtk::ListItem>() {
@@ -2807,7 +3154,11 @@ fn connect(app: &Rc<App>) {
     }
 
     // Window actions
-    let actions: [(&str, AppAction); 16] = [
+    let actions: [(&str, AppAction); 20] = [
+        ("undo", Box::new(|me| me.undo(false))),
+        ("redo", Box::new(|me| me.undo(true))),
+        ("search", Box::new(|me| me.open_search())),
+        ("delete-picked", Box::new(|me| me.delete_picked())),
         ("new-task", Box::new(|me| me.start_draft(false))),
         ("quick-entry", Box::new(|me| me.quick_entry())),
         ("new-project", Box::new(|me| me.new_project())),
@@ -2877,9 +3228,18 @@ fn connect(app: &Rc<App>) {
     gapp.set_accels_for_action("win.sync", &["<Control>r"]);
     gapp.set_accels_for_action("win.new-project", &["<Control><Shift>n"]);
     gapp.set_accels_for_action("win.quick-entry", &["<Control>n"]);
+    gapp.set_accels_for_action("win.search", &["<Control>f"]);
     gapp.set_accels_for_action("win.focus", &["<Control><Shift>f"]);
     gapp.set_accels_for_action("win.indent", &["<Control>bracketright"]);
     gapp.set_accels_for_action("win.outdent", &["<Control>bracketleft"]);
+    {
+        let weak = Rc::downgrade(app);
+        ui.focus_button.connect_clicked(move |_| {
+            if let Some(me) = weak.upgrade() {
+                me.focus_button_clicked();
+            }
+        });
+    }
     {
         let weak = Rc::downgrade(app);
         ui.focus_banner.connect_button_clicked(move |_| {

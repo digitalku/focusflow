@@ -239,8 +239,6 @@ pub struct Inspector {
     project_group: adw::PreferencesGroup,
     ptype: adw::ComboRow,
     pstatus: adw::ComboRow,
-    review: adw::ActionRow,
-    reviewed: gtk::Button,
     project_focus: gtk::Button,
 
     status_label: gtk::Label,
@@ -383,16 +381,9 @@ impl Inspector {
             .title("Status")
             .model(&strings(&["Active", "On hold"]))
             .build();
-        let review = adw::ActionRow::builder().title("Next review").build();
-        let reviewed = gtk::Button::builder()
-            .label("Mark reviewed")
-            .valign(gtk::Align::Center)
-            .build();
-        review.add_suffix(&reviewed);
         let project_group = adw::PreferencesGroup::builder().title("Project").build();
         project_group.add(&ptype);
         project_group.add(&pstatus);
-        project_group.add(&review);
         let (focus_row_p, project_focus) = focus_row("Show only this project everywhere");
         project_group.add(&focus_row_p);
 
@@ -426,7 +417,9 @@ impl Inspector {
         folder_group.add(&focus_row_f);
         let folder_delete = gtk::Button::with_label("Delete folder");
         folder_delete.add_css_class("destructive-action");
-        folder_delete.set_tooltip_text(Some("Its projects and folders move up one level"));
+        folder_delete.set_tooltip_text(Some(
+            "Only without projects in it; folders in it move up one level",
+        ));
         let folder_box = gtk::Box::new(gtk::Orientation::Vertical, 18);
         folder_box.append(&folder_group);
         folder_box.append(&folder_delete);
@@ -558,8 +551,6 @@ impl Inspector {
             project_group,
             ptype,
             pstatus,
-            review,
-            reviewed,
             project_focus,
             status_label,
             active,
@@ -819,14 +810,6 @@ impl Inspector {
                 ProjectStatus::Active => 0,
                 ProjectStatus::OnHold => 1,
             });
-            let next = p
-                .next_review_at
-                .map_or_else(|| "Not scheduled".to_string(), |d| short_date(d, m.today));
-            let every = p
-                .review_every
-                .map_or_else(|| "never".to_string(), |r| format!("every {r}"));
-            self.review
-                .set_subtitle(&glib::markup_escape_text(&format!("{next} ({every})")));
             show_focus(&self.project_focus, app.focus_id() == Some(id));
         }
 
@@ -1249,11 +1232,6 @@ impl Inspector {
         me.pstatus.connect_selected_notify(move |_| f());
 
         let f = with_task(Rc::new(|app, id| {
-            app.act(|m| m.mark_reviewed(id));
-        }));
-        me.reviewed.connect_clicked(move |_| f());
-
-        let f = with_task(Rc::new(|app, id| {
             app.inspector.reset_status(app, id);
             let status = app.model.borrow().snap.task(id).map(|t| t.status);
             match status {
@@ -1261,9 +1239,10 @@ impl Inspector {
                     app.act(|m| m.undrop(id));
                 }
                 Some(TaskStatus::Completed) => {
-                    if app.act(|m| m.uncomplete(id)).is_some() {
-                        app.act(|m| m.drop_task(id));
-                    }
+                    app.act(|m| {
+                        m.uncomplete(id)?;
+                        m.drop_task(id)
+                    });
                 }
                 _ => {
                     app.act(|m| m.drop_task(id));
@@ -1294,8 +1273,7 @@ impl Inspector {
         me.folder_delete.connect_clicked(move |_| {
             let Some(app) = w.upgrade() else { return };
             if let Some(Selection::Folder(id)) = app.inspector.current.get() {
-                app.inspector.text_dirty.set(false);
-                app.act(|m| m.delete_folder(id));
+                app.delete_folder(id);
             }
         });
 

@@ -133,7 +133,7 @@ zone. "Today" is the device's local date. A task starts or is due *on a day*.
 | `status` | `active` \| `on_hold` | Completed/dropped use the task's own `status`. |
 | `review_every` | duration \| null | e.g. `7d`, `1m`. null = never reviewed. A new project starts with the synced setting *default review interval* (§3.7). |
 | `last_reviewed_at` | date \| null | |
-| `next_review_at` | date \| null | Set to last review + `review_every` when the user marks it reviewed. |
+| `next_review_at` | date \| null | Not used by the Linux app since the Review perspective was removed; the review fields stay in the data. Set to last review + `review_every` when the user marks it reviewed. |
 | `default_tag_ids` | list of tag ids | Optional: tags new actions in this project start with. They apply when an action is created anywhere under the project (the nearest project above it), after any tags given at creation. Moving an action in does not add them. Dropped and deleted tags are skipped; deleting a tag takes it out of every list. |
 
 A **single-actions** project is a list of unrelated actions (e.g. "Errands",
@@ -359,10 +359,9 @@ whatever tags the steps carry.
 | **Forecast** | Remaining dated actions in groups: **Overdue** (due before today), **Today** (starts today, or no start and due today), **Already started** (start before today, not overdue), **Upcoming** (start after today; only with "show deferred" on). Projects with a start or due date appear in the same groups. Flagging does not add to Forecast. |
 | **Flagged** | Remaining flagged actions. |
 | **No Date** | Remaining actions with no effective start and no effective due date: the "someday" pile. Nothing here can be deferred, so it has no "show deferred" toggle. |
-| **Review** | Projects whose `next_review_at` is today or earlier. |
 | **Completed** | Completed items, newest first, with "Archive completed before <date>" (§11). |
 | **Recently deleted** | Tasks deleted in the last 30 days, one row per delete, with **Restore** (§9). |
-| **Search** | Title and note matches across the database (not a stored perspective; opened with `/`). |
+| **Search** | Title and note matches across the database (not a stored perspective; opened with Ctrl+F). |
 
 ## 9. Deleting, dropping, undo
 
@@ -390,9 +389,9 @@ whatever tags the steps carry.
   (sync-design §4). There is no "empty trash" for everything at once.
 - Folders, tags and perspectives are not in Recently deleted; undo and backups
   cover them.
-- Deleting a tag removes its links, never the tasks. Deleting a folder moves
-  its contents to the parent folder or top level unless the user chooses to
-  delete them too.
+- Deleting a tag removes its links, never the tasks. A folder with
+  projects in it, or in its subfolders, cannot be deleted: move or delete them
+  first. Its subfolders move to the parent folder or top level.
 
 ## 10. Integrity rules
 

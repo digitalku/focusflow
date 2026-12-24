@@ -8,6 +8,7 @@ use std::rc::Rc;
 use focusflow_core::model::ProjectType;
 use focusflow_core::views::{Focus, Item, Perspective};
 use gtk::prelude::*;
+use gtk::{gdk, gio, glib, graphene};
 
 use super::{App, Nav, rowctl};
 use crate::model::TreeLine;
@@ -77,6 +78,77 @@ impl App {
             None => self.ui.project_list.unselect_all(),
         }
         self.filling_column.set(false);
+    }
+
+    /// Delete the project or folder picked in the column.
+    pub(super) fn delete_picked(self: &Rc<Self>) {
+        if self.nav.get() != Nav::Perspective(Perspective::Projects) {
+            return;
+        }
+        match self.project_scope.get() {
+            Some(Focus::Project(id)) => self.delete_task(id),
+            Some(Focus::Folder(id)) => self.delete_folder(id),
+            None => {}
+        }
+    }
+
+    /// The context menu of a row of the column, at `x`, `y` in the column.
+    /// Picks the row first, as a click would.
+    pub(super) fn show_column_menu(self: &Rc<Self>, x: f64, y: f64) {
+        let list = &self.ui.project_list;
+        let Some(row) = list.row_at_y(y as i32) else {
+            return;
+        };
+        list.select_row(Some(&row));
+        let Some(scope) = self.project_scope.get() else {
+            return;
+        };
+        // The menu acts on what is picked in the column, not on what was
+        // selected in the list.
+        self.inspector.load(self, None);
+        self.select_none();
+        let menu = gio::Menu::new();
+        let item = |label: &str, action: &str, accel: Option<&str>| {
+            let section = gio::Menu::new();
+            let item = gio::MenuItem::new(Some(label), Some(action));
+            if let Some(accel) = accel {
+                item.set_attribute_value("accel", Some(&accel.to_variant()));
+            }
+            section.append_item(&item);
+            menu.append_section(None, &section);
+        };
+        let focused = self.focus.get() == Some(scope);
+        item(
+            if focused { "Unfocus" } else { "Focus" },
+            "win.focus",
+            Some("<Control><Shift>f"),
+        );
+        let delete = match scope {
+            Focus::Project(_) => "Delete Project",
+            Focus::Folder(_) => "Delete Folder",
+        };
+        item(delete, "win.delete-picked", None);
+        let popover = gtk::PopoverMenu::from_model(Some(&menu));
+        popover.set_has_arrow(false);
+        popover.set_halign(gtk::Align::Start);
+        popover.set_parent(&self.ui.project_pane);
+        let at = list
+            .compute_point(
+                &self.ui.project_pane,
+                &graphene::Point::new(x as f32, y as f32),
+            )
+            .unwrap_or(graphene::Point::new(0.0, 0.0));
+        popover.set_pointing_to(Some(&gdk::Rectangle::new(
+            at.x() as i32,
+            at.y() as i32,
+            1,
+            1,
+        )));
+        popover.connect_closed(|p| {
+            let p = p.clone();
+            glib::idle_add_local_once(move || p.unparent());
+        });
+        popover.popup();
     }
 
     /// A row of the column was picked.

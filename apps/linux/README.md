@@ -40,6 +40,7 @@ Under Flatpak the data folder is `~/.var/app/com.digitalku.focusflow/data/focusf
 | File | What it does |
 |---|---|
 | `model.rs` | The data and every edit, without GTK (tested). |
+| `model/undo.rs` | Undo and redo: the fields each edit changed (tested). |
 | `sync.rs` | The sync target (a folder, or Dropbox through a local copy) and one sync cycle, without GTK (tested). |
 | `secret.rs` | The Dropbox sign-in in the keyring. |
 | `window/dropbox.rs` | Connect and Disconnect Dropbox in Preferences. |
@@ -95,7 +96,7 @@ anything not sent yet is kept and sent on the next start.
 
 ## Focus
 
-- **Focus** narrows every perspective to one project, or one folder with everything inside it. Focus on the selected project or folder (or the project of the selected action) with Ctrl+Shift+F, or the Focus button in its inspector. Press it again, or Unfocus in the banner, to see everything.
+- **Focus** narrows every perspective to one project, or one folder with everything inside it. Focus on the selected project or folder (or the project of the selected action, or what is picked in the Projects column) with the Focus button at the top, beside +, with Ctrl+Shift+F, or from its inspector or right-click menu. The top button stays lit while there is a focus; press it again, or Unfocus in the banner, to see everything.
 - It stays while you switch perspectives. A banner names what is focused, and the subtitle says "Focused".
 - The **Inbox** is not narrowed: its items are in no project yet. Search and Recently deleted look everywhere too. The counts in the rail follow the focus.
 - Focused on a project, a new task added outside the Inbox, with nothing selected, goes into that project.
@@ -103,8 +104,10 @@ anything not sent yet is kept and sent on the next start.
 
 ## Working with the list
 
-- **Sidebar**: a narrow rail, as in OmniFocus: each perspective is a colored icon with its name under it, and its count on the icon. Forecast comes right under the Inbox. Ctrl+1 to Ctrl+9 open them in order (Inbox, Forecast, Projects, Tags, Flagged, No Date, Review, Completed, Deleted); the main menu sits at the top of the rail.
-- **Projects column**: in Projects, a column beside the list holds the folders and the projects still to do, in order, each project with the icon of its type (parallel, sequential, single actions). Pick one to see only what is inside it in the list (the project's actions, or the folder's projects), always open, with its name as the title; the project itself is not repeated as a row. New tasks typed with nothing selected go into the picked project. New Project and New Folder sit at the foot of the column; they go into the picked folder (or the picked project's folder) and the new one is then picked. Projects opens with the list empty until a folder or project is picked; there is no list of every project. The column follows the focus, and hides while searching and on narrow windows.
+- **Sidebar**: a narrow rail, as in OmniFocus: each perspective is a colored icon with its name under it, and its count on the icon. Forecast comes right under the Inbox. Ctrl+1 to Ctrl+8 open them in order (Inbox, Forecast, Projects, Tags, Flagged, No Date, Completed, Deleted); the main menu sits at the top of the rail.
+- **Projects column**: in Projects, a column beside the list holds the folders and the projects still to do, in order, each project with the icon of its type (parallel, sequential, single actions). Pick one to see only what is inside it in the list (the project's actions, or the folder's projects), always open, with its name as the title; the project itself is not repeated as a row. New tasks typed with nothing selected go into the picked project. New Project and New Folder sit at the foot of the column; they go into the picked folder (or the picked project's folder) and the new one is then picked. Right click a row of the column for Focus and Delete. A folder can be deleted only when no project is in it or in its subfolders, completed and dropped ones included; its subfolders move up one level. Deleting a project, from anywhere, asks first and says how many actions go with it; Undo brings it back. Projects opens with the list empty until a folder or project is picked; there is no list of every project. The column follows the focus, and hides while searching and on narrow windows.
+- **Search**: Ctrl+F or the magnifier button; Escape closes it.
+- **Undo and redo**: Ctrl+Z takes back the last change and Ctrl+Shift+Z does it again, also in the main menu: moves, deletes, completing, dates, tags, new items and so on, up to 100 steps, until the app closes. Text typed in one go is one step; in a text field Ctrl+Z undoes the typing there. An undo is a new change that syncs like any other, and leaves alone a field that a sync has changed since. Delete Now cannot be undone.
 - **View options** (eye button): for each perspective, choose what to show of completed and dropped tasks (Hide, Recent: the last 7 days, All), deferred tasks (Hide, Soon: starting in the next 7 days, All) and waiting tasks (Hide, Show, Only). Each perspective starts at Recent, Soon and Show; a change is kept in this computer's database until you change it again.
 - **Inspector**: shown or hidden with the header button or `i`, and it stays that way; selecting a task no longer opens or closes it. With nothing selected it says so. Its top, as in the web FocusFlow: "Status: Active" (or Waiting, Completed, Dropped) over one segment of Active, Waiting (hourglass) and Completed, with the current one filled, then Drop and Delete. Picking a status reopens a done or dropped task first; Waiting is an active task waiting on someone else. Drop is lit while the task is dropped; click it again to undrop.
 - **+ menu** (the arrow beside +): New Task (`n`) and New Subtask (Shift+N) everywhere, each with its key; New Project (Shift+Ctrl+N) and New Folder only in Projects; New Tag only in Tags.
@@ -131,7 +134,6 @@ anything not sent yet is kept and sent on the next start.
 
 - Estimates and attachments.
 - Custom perspectives.
-- Undo, other than the Undo button that appears after a delete.
 - Drag and drop in Tags and Forecast, and onto the sidebar: left out on purpose (drag only moves things; see above).
 - Quick Entry behind a global shortcut.
 - Archive completed tasks.

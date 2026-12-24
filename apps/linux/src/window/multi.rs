@@ -239,19 +239,25 @@ impl App {
     /// with one Undo for all of them.
     pub fn delete_tasks(self: &Rc<Self>, ids: Vec<Uuid>) {
         if let [one] = ids.as_slice() {
-            self.move_selection(1);
+            if !self.any_project(&ids) {
+                self.move_selection(1);
+            }
             self.delete_task(*one);
             return;
         }
-        let Some(deleted) = self.act(|m| m.delete_tasks(&ids)) else {
+        if self.any_project(&ids) {
+            self.confirm_delete_projects(ids);
+        } else {
+            self.delete_tasks_now(&ids);
+        }
+    }
+
+    pub(super) fn delete_tasks_now(self: &Rc<Self>, ids: &[Uuid]) {
+        let Some((_, step)) = self.act_step(|m| m.delete_tasks(ids)) else {
             return;
         };
         let toast = adw::Toast::new(&format!("Deleted {} tasks", ids.len()));
-        toast.set_button_label(Some("Undo"));
-        let me = self.clone();
-        toast.connect_button_clicked(move |_| {
-            me.act(|m| m.restore_tasks(&deleted));
-        });
+        self.offer_undo(&toast, step);
         self.ui.toasts.add_toast(toast);
     }
 

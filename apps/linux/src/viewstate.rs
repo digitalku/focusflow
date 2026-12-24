@@ -35,7 +35,6 @@ fn perspective_key(p: Perspective) -> &'static str {
         Perspective::Forecast => "forecast",
         Perspective::Flagged => "flagged",
         Perspective::NoDate => "no_date",
-        Perspective::Review => "review",
         Perspective::Completed => "completed",
     }
 }

@@ -51,15 +51,6 @@ fn new_projects_get_the_default_review() {
     let p = m.add_project("Home", None).unwrap();
     let role = m.snap.task(p).unwrap().project.clone().unwrap();
     assert_eq!(role.next_review_at, NaiveDate::from_ymd_opt(2026, 12, 25));
-    m.edit_task(p, |t| {
-        t.project.as_mut().unwrap().next_review_at = Some(today());
-    })
-    .unwrap();
-    assert_eq!(titles(&m, Perspective::Review), ["Home"]);
-    m.mark_reviewed(p).unwrap();
-    assert!(titles(&m, Perspective::Review).is_empty());
-    let role = m.snap.task(p).unwrap().project.clone().unwrap();
-    assert_eq!(role.last_reviewed_at, Some(today()));
 }
 
 #[test]
@@ -511,52 +502,160 @@ fn a_new_task_takes_its_dates_and_repeat_where_it_may_have_them() {
     assert_eq!((t.start_date, t.repeat), (None, None));
 }
 
+/// Every live item with its fields, to compare whole states.
+fn state(m: &Model) -> Vec<String> {
+    let s = &m.snap;
+    let mut all: Vec<String> = s.live_tasks().map(|t| format!("{t:?}")).collect();
+    all.extend(
+        s.folders
+            .values()
+            .filter(|f| !f.deleted)
+            .map(|f| format!("{f:?}")),
+    );
+    all.extend(
+        s.tags
+            .values()
+            .filter(|t| !t.deleted)
+            .map(|t| format!("{t:?}")),
+    );
+    all.extend(
+        s.task_tags
+            .values()
+            .filter(|l| !l.deleted)
+            .map(|l| format!("{l:?}")),
+    );
+    all.sort();
+    all
+}
+
 #[test]
-fn a_move_can_be_undone_from_where_the_item_was() {
+fn every_edit_can_be_undone_and_redone() {
     let mut m = model();
-    let p = m.add_project("P", None).unwrap();
-    let a = m.add_task("a", Place::Under(p), false).unwrap();
-    let b = m.add_task("b", Place::Under(p), false).unwrap();
-    let c = m.add_task("c", Place::Under(p), false).unwrap();
-    let projects = |m: &Model| titles(m, Perspective::Projects);
-    let start = ["P", "  a", "  b", "  c"];
-    assert_eq!(projects(&m), start);
-
-    // Each move, then back to where the item was before it.
-    for (what, to) in [
-        (b, Spot::Into(Item::Task(c))),
-        (a, Spot::After(Item::Task(c))),
-        (c, Spot::Before(Item::Task(a))),
-        (a, Spot::Into(Item::Task(b))),
-    ] {
-        let back = m.spot_of(Item::Task(what)).unwrap();
-        assert!(m.move_item(Item::Task(what), to).unwrap());
-        assert_ne!(projects(&m), start);
-        assert!(m.move_item(Item::Task(what), back).unwrap());
-        assert_eq!(projects(&m), start);
-    }
-    // The only action of a task goes back into it.
-    assert!(
-        m.move_item(Item::Task(c), Spot::Into(Item::Task(b)))
-            .unwrap()
-    );
-    assert_eq!(m.spot_of(Item::Task(c)), Some(Spot::Into(Item::Task(b))));
-
-    // Projects and folders too; one alone at the top has no spot.
     let work = m.add_folder("Work", None).unwrap();
-    assert_eq!(
-        m.spot_of(Item::Folder(work)),
-        Some(Spot::After(Item::Task(p)))
-    );
-    assert!(
-        m.move_item(Item::Task(p), Spot::Into(Item::Folder(work)))
+    let p = m.add_project("P", Some(work)).unwrap();
+    let a = m.add_task("a", Place::Under(p), false).unwrap();
+    let step = m.add_task("step", Place::Under(a), false).unwrap();
+    let c = m.add_task("c", Place::Under(p), false).unwrap();
+    let tag = m.add_tag("home", None).unwrap();
+    m.tag_tasks(&[a], tag).unwrap();
+    m.edit_task(c, |t| {
+        t.start_date = Some(today());
+        t.repeat = Some(focusflow_core::model::Repeat {
+            unit: focusflow_core::model::Unit::Week,
+            interval: 1,
+            from: focusflow_core::model::RepeatFrom::Schedule,
+        });
+    })
+    .unwrap();
+    let start = state(&m);
+
+    type Edit = fn(&mut Model, [Uuid; 6]) -> Result<()>;
+    let edits: [(&str, Edit); 11] = [
+        ("Move “c”", |m, [_, _, a, _, c, _]| {
+            m.move_item(Item::Task(c), Spot::Before(Item::Task(a)))
+                .map(drop)
+        }),
+        ("Move “step”", |m, [_, p, _, step, ..]| {
+            m.move_item(Item::Task(step), Spot::Into(Item::Task(p)))
+                .map(drop)
+        }),
+        ("Move “P”", |m, [_, p, ..]| {
+            m.move_project(p, None).map(drop)
+        }),
+        ("Delete “P”", |m, [_, p, ..]| m.delete(p)),
+        ("Delete “Work”", |m, [work, ..]| m.delete_folder(work)),
+        ("Delete “home”", |m, [.., tag]| m.delete_tag(tag)),
+        ("Complete “a”", |m, [_, _, a, ..]| {
+            m.complete(a, true).map(drop)
+        }),
+        // Completing a repeating task adds the next one.
+        ("Complete “c”", |m, [.., c, _]| {
+            m.complete(c, false).map(drop)
+        }),
+        ("Drop “c”", |m, [.., c, _]| m.drop_task(c).map(drop)),
+        ("Add “new”", |m, [_, p, ..]| {
+            m.add_task("new", Place::Under(p), false).map(drop)
+        }),
+        ("Edit “c”", |m, [.., c, _]| {
+            m.edit_task(c, |t| t.due_date = Some(today())).map(drop)
+        }),
+    ];
+    let ids = [work, p, a, step, c, tag];
+    for (what, edit) in edits {
+        m.recorded(|m| edit(m, ids)).unwrap();
+        let after = state(&m);
+        assert_ne!(after, start, "{what}");
+        assert_eq!(m.undo().unwrap().unwrap().what, what);
+        assert_eq!(state(&m), start, "{what}");
+        assert_eq!(m.redo().unwrap().unwrap().what, what);
+        assert_eq!(state(&m), after, "{what}");
+        m.undo().unwrap();
+        assert_eq!(state(&m), start, "{what}");
+    }
+    assert_eq!(m.undo().unwrap(), None);
+}
+
+#[test]
+fn undo_steps_go_back_one_by_one_and_an_edit_ends_redo() {
+    let mut m = model();
+    let a = m.add_task("a", Place::Inbox, false).unwrap();
+    let b = m.add_task("b", Place::Inbox, false).unwrap();
+    let flag = |m: &mut Model, id: Uuid| {
+        m.recorded(|m| m.edit_task(id, |t| t.flagged = true))
             .unwrap()
-    );
-    assert_eq!(
-        m.spot_of(Item::Task(p)),
-        Some(Spot::Into(Item::Folder(work)))
-    );
-    assert_eq!(m.spot_of(Item::Folder(work)), None);
+            .1
+    };
+    let first = flag(&mut m, a).unwrap();
+    flag(&mut m, b).unwrap();
+    // An edit that changes nothing is no step.
+    assert_eq!(flag(&mut m, b), None);
+    // A toast's Undo takes back its own edit, once.
+    assert!(m.undo_step(first).unwrap().is_some());
+    assert_eq!(titles(&m, Perspective::Flagged), ["b"]);
+    assert_eq!(m.undo_step(first).unwrap(), None);
+    m.undo().unwrap().unwrap();
+    assert!(titles(&m, Perspective::Flagged).is_empty());
+    flag(&mut m, b).unwrap();
+    assert_eq!(m.redo().unwrap(), None);
+}
+
+#[test]
+fn typing_is_one_undo_step() {
+    let mut m = model();
+    let a = m.add_task("a", Place::Inbox, false).unwrap();
+    for text in ["ab", "abc", "abcd"] {
+        m.recorded(|m| m.edit_task(a, |t| t.title = text.into()))
+            .unwrap();
+    }
+    m.undo().unwrap().unwrap();
+    assert_eq!(titles(&m, Perspective::Inbox), ["a"]);
+    m.redo().unwrap().unwrap();
+    assert_eq!(titles(&m, Perspective::Inbox), ["abcd"]);
+}
+
+#[test]
+fn undo_leaves_what_changed_since() {
+    let mut m = model();
+    let a = m.add_task("a", Place::Inbox, false).unwrap();
+    m.recorded(|m| {
+        m.edit_task(a, |t| {
+            t.title = "b".into();
+            t.flagged = true;
+        })
+    })
+    .unwrap();
+    // As a sync would: not one of this session's edits.
+    m.edit_task(a, |t| t.title = "from elsewhere".into())
+        .unwrap();
+    m.undo().unwrap().unwrap();
+    let t = m.snap.task(a).unwrap();
+    assert_eq!((t.title.as_str(), t.flagged), ("from elsewhere", false));
+
+    // Deleted for good: nothing to bring back.
+    m.recorded(|m| m.delete(a)).unwrap();
+    m.recorded(|m| m.purge_deleted(&[a])).unwrap();
+    assert_eq!(m.undo().unwrap(), None);
+    assert!(titles(&m, Perspective::Inbox).is_empty());
 }
 
 #[test]
@@ -635,4 +734,34 @@ fn a_tag_goes_on_and_off_several_tasks() {
     assert_eq!(m.tags_of(a).len(), 1);
     m.untag_tasks(&[a, b], tag).unwrap();
     assert!(m.tags_of(a).is_empty() && m.tags_of(b).is_empty());
+}
+
+#[test]
+fn what_is_inside_a_project_is_counted_at_any_depth() {
+    let mut m = model();
+    let p = m.add_project("P", None).unwrap();
+    let a = m.add_task("a", Place::Under(p), false).unwrap();
+    m.add_task("step", Place::Under(a), false).unwrap();
+    let gone = m.add_task("gone", Place::Under(p), false).unwrap();
+    m.delete(gone).unwrap();
+    let q = m.add_project("Q", None).unwrap();
+    m.add_task("b", Place::Under(q), false).unwrap();
+    assert_eq!(m.count_inside(&[p]), 2);
+    assert_eq!(m.count_inside(&[p, q]), 3);
+}
+
+#[test]
+fn projects_in_a_folder_are_counted_with_its_subfolders() {
+    let mut m = model();
+    let work = m.add_folder("Work", None).unwrap();
+    let inner = m.add_folder("Inner", Some(work)).unwrap();
+    m.add_project("Elsewhere", None).unwrap();
+    assert_eq!(m.projects_inside(work), (0, 0));
+    m.add_project("P", Some(inner)).unwrap();
+    let done = m.add_project("Done", Some(work)).unwrap();
+    m.complete(done, true).unwrap();
+    let gone = m.add_project("Gone", Some(work)).unwrap();
+    m.delete(gone).unwrap();
+    assert_eq!(m.projects_inside(work), (1, 1));
+    assert_eq!(m.projects_inside(inner), (1, 0));
 }

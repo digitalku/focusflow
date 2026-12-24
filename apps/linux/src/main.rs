@@ -64,7 +64,6 @@ button.ff-status-delete:hover { background: alpha(var(--destructive-color), 0.15
 .ff-rail-forecast { color: var(--red-3); }
 .ff-rail-flagged { color: var(--orange-3); }
 .ff-rail-nodate { color: var(--yellow-4); }
-.ff-rail-review { color: var(--purple-1); }
 .ff-rail-completed { color: var(--green-4); }
 .ff-rail-deleted { color: var(--light-5); }
 .ff-project-column { background: var(--secondary-sidebar-bg-color); box-shadow: inset -1px 0 var(--border-color); }

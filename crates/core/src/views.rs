@@ -24,19 +24,17 @@ pub enum Perspective {
     Forecast,
     Flagged,
     NoDate,
-    Review,
     Completed,
 }
 
 impl Perspective {
-    pub const ALL: [Perspective; 8] = [
+    pub const ALL: [Perspective; 7] = [
         Perspective::Inbox,
         Perspective::Projects,
         Perspective::Tags,
         Perspective::Forecast,
         Perspective::Flagged,
         Perspective::NoDate,
-        Perspective::Review,
         Perspective::Completed,
     ];
 
@@ -62,7 +60,7 @@ impl Perspective {
                 completed: false,
                 waiting: true,
             },
-            Perspective::Review | Perspective::Completed => Offered::default(),
+            Perspective::Completed => Offered::default(),
         }
     }
 }
@@ -727,27 +725,6 @@ fn build_all(ctx: &Ctx<'_>, p: Perspective, toggles: Toggles) -> View {
                         || ctx.is_kept(t.id))
             });
             single(ctx.forest(&matches, toggles))
-        }
-        Perspective::Review => {
-            let today = ctx.today;
-            let matches = ctx.sorted_matches(toggles, |t, s| {
-                ctx.remaining(t.id, s)
-                    && t.project
-                        .as_ref()
-                        .and_then(|p| p.next_review_at)
-                        .is_some_and(|d| d <= today)
-            });
-            // Projects only; their actions are not part of a review list.
-            single(
-                matches
-                    .into_iter()
-                    .map(|id| Row {
-                        item: Item::Task(id),
-                        depth: 0,
-                        has_children: false,
-                    })
-                    .collect(),
-            )
         }
         Perspective::Completed => {
             let mut done: Vec<&Task> = ctx
