@@ -651,7 +651,7 @@ dependencies = [
 
 [[package]]
 name = "focusflow-core"
-version = "0.2.3"
+version = "0.2.4"
 dependencies = [
  "chrono",
  "serde",
@@ -662,7 +662,7 @@ dependencies = [
 
 [[package]]
 name = "focusflow-gtk"
-version = "0.2.3"
+version = "0.2.4"
 dependencies = [
  "chrono",
  "focusflow-core",
@@ -680,7 +680,7 @@ dependencies = [
 
 [[package]]
 name = "focusflow-store"
-version = "0.2.3"
+version = "0.2.4"
 dependencies = [
  "chrono",
  "focusflow-core",
@@ -694,7 +694,7 @@ dependencies = [
 
 [[package]]
 name = "focusflow-sync"
-version = "0.2.3"
+version = "0.2.4"
 dependencies = [
  "base64 0.22.1",
  "chrono",

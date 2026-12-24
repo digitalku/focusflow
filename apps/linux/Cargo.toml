@@ -1,7 +1,7 @@
 [package]
 name = "focusflow-gtk"
 description = "FocusFlow for Linux (GTK 4 and libadwaita)"
-version = "0.2.3"
+version = "0.2.4"
 edition.workspace = true
 rust-version = "1.92" # gtk4-rs 0.11
 license.workspace = true

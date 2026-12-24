@@ -10,18 +10,19 @@
   </developer>
   <description>
     <p>
-      A task manager for GNOME, built around projects, tags and review. Your
+      A task manager for GNOME, built around projects, tags and dates. Your
       tasks live on your computer and work without a connection; sync keeps
       your devices in step.
     </p>
     <ul>
-      <li>Inbox, Projects, Forecast, Flagged, No Date, Review and Completed perspectives</li>
+      <li>Inbox, Projects, Forecast, Flagged, No Date and Completed perspectives</li>
       <li>Folders and projects, parallel or sequential, with actions nested inside actions</li>
       <li>Defer and due dates, repeating tasks, flags and waiting</li>
       <li>Tags with colors, a quick filter that narrows every perspective, and default tags per project</li>
       <li>Select several tasks to edit, move or complete them together</li>
       <li>Sync through Dropbox, or through any folder another tool keeps in sync</li>
       <li>Back up to a file and restore from it; deleted tasks can be brought back</li>
+      <li>Undo and redo</li>
     </ul>
   </description>
   <launchable type="desktop-id">com.digitalku.focusflow.desktop</launchable>
@@ -36,6 +37,19 @@
     <control>pointing</control>
   </supports>
   <releases>
+    <release version="0.2.4" date="2026-12-24">
+      <description>
+        <p>Fixes the list jumping to the top when you check off an action, and adds undo.</p>
+        <ul>
+          <li>Ctrl+Z takes back the last change, such as a wrong drag, a delete or a new date, and Ctrl+Shift+Z does it again.</li>
+          <li>A Focus button at the top shows only the selected project or folder.</li>
+          <li>Right click a project or folder beside the Projects list to focus on it or delete it.</li>
+          <li>Deleting a project asks first, and a folder that still has projects in it cannot be deleted.</li>
+          <li>Search opens with Ctrl+F.</li>
+          <li>The Review perspective is gone, so Completed is now Ctrl+7 and Deleted Ctrl+8.</li>
+        </ul>
+      </description>
+    </release>
     <release version="0.2.3" date="2026-12-22">
       <description>
         <p>Fixes the app freezing, sometimes, when leaving a note in the inspector.</p>
