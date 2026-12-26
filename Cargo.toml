@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/core", "crates/store", "crates/sync", "apps/linux"]
+members = ["crates/core", "crates/store", "crates/sync", "crates/app", "crates/bridge", "apps/linux"]
 
 [workspace.package]
 version = "0.2.4"
@@ -10,6 +10,7 @@ license = "UNLICENSED"
 
 [workspace.dependencies]
 chrono = { version = "0.4", features = ["serde"] }
+focusflow-app = { path = "crates/app" }
 focusflow-core = { path = "crates/core" }
 focusflow-store = { path = "crates/store" }
 focusflow-sync = { path = "crates/sync" }

@@ -1,12 +1,10 @@
 //! FocusFlow for Linux: GTK 4 and libadwaita on top of the shared Rust core.
 
 mod inspector;
-mod model;
 mod openrow;
 mod paths;
 mod rows;
 mod secret;
-mod sync;
 mod tagfield;
 mod viewstate;
 mod window;
@@ -15,6 +13,7 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 use adw::prelude::*;
+use focusflow_app::{model, sync};
 use gtk::{gdk, glib};
 
 /// Reverse-DNS application id (desktop file, D-Bus name, settings).

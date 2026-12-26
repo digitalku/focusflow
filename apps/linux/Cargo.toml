@@ -14,13 +14,12 @@ path = "src/main.rs"
 [dependencies]
 adw = { version = "0.9", package = "libadwaita", features = ["v1_8"] }
 chrono.workspace = true
+focusflow-app.workspace = true
 focusflow-core.workspace = true
 focusflow-store.workspace = true
 focusflow-sync.workspace = true
 oo7 = { version = "0.6", default-features = false, features = ["async-std", "native_crypto"] }
 gtk = { version = "0.11", package = "gtk4", features = ["v4_20"] }
-serde_json.workspace = true
-thiserror.workspace = true
 uuid.workspace = true
 
 [build-dependencies]

@@ -1,0 +1,20 @@
+<!-- FocusFlow-icons/FocusFlow-icon.svg, its square fitted to the visible 72dp. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android" xmlns:aapt="http://schemas.android.com/aapt"
+    android:width="108dp" android:height="108dp" android:viewportWidth="108" android:viewportHeight="108">
+    <group android:translateX="19.44" android:translateY="25.20" android:scaleX="0.72" android:scaleY="0.72">
+        <path android:pathData="M12,52Q21,40 30,52T46,64L82,26" android:strokeWidth="9" android:strokeLineCap="round" android:strokeLineJoin="round">
+            <aapt:attr name="android:strokeColor">
+                <gradient android:type="linear" android:startX="0" android:startY="26" android:endX="0" android:endY="64"
+                    android:startColor="#BFDBFE" android:endColor="#3B82F6" />
+            </aapt:attr>
+        </path>
+    </group>
+    <group android:translateX="16.56" android:translateY="13.68" android:scaleX="0.72" android:scaleY="0.72">
+        <path android:pathData="M12,52Q21,40 30,52T46,64L82,26" android:strokeWidth="9" android:strokeLineCap="round" android:strokeLineJoin="round">
+            <aapt:attr name="android:strokeColor">
+                <gradient android:type="linear" android:startX="0" android:startY="26" android:endX="0" android:endY="64"
+                    android:startColor="#FFFFFF" android:endColor="#DBEAFE" />
+            </aapt:attr>
+        </path>
+    </group>
+</vector>

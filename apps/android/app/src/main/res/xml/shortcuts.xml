@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<shortcuts xmlns:android="http://schemas.android.com/apk/res/android">
+    <shortcut
+        android:shortcutId="new_task"
+        android:enabled="true"
+        android:icon="@drawable/ic_shortcut_add"
+        android:shortcutShortLabel="@string/shortcut_new_task">
+        <intent
+            android:action="com.digitalku.focusflow.NEW_TASK"
+            android:targetClass="com.digitalku.focusflow.MainActivity"
+            android:targetPackage="com.digitalku.focusflow" />
+    </shortcut>
+</shortcuts>

@@ -1,0 +1,27 @@
+[package]
+name = "focusflow-bridge"
+description = "FocusFlow for apps not written in Rust: one JSON call, and its JNI entry points for Android"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lib]
+name = "focusflow_bridge"
+crate-type = ["lib", "cdylib"]
+
+[dependencies]
+chrono.workspace = true
+focusflow-app.workspace = true
+focusflow-core.workspace = true
+focusflow-store.workspace = true
+focusflow-sync.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+uuid.workspace = true
+
+[target.'cfg(target_os = "android")'.dependencies]
+jni = "0.21"
+
+[dev-dependencies]
+tempfile.workspace = true

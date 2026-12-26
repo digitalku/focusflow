@@ -2,7 +2,7 @@
 
 Status: **agreed in discussion on 2026-12-18**. The engine, the local folder backend and the Dropbox backend are implemented; attachments are not.
 
-FocusFlow is a local-first task manager (Rust core; GTK for Linux, then
+FocusFlow is a local-first task manager (Rust core; GTK for Linux, Compose for
 Android; Windows/macOS later). This document defines how devices share data.
 It is written so the same on-disk format works for every sync backend we plan:
 a synced local folder now, the Dropbox API next, and possibly our own sync

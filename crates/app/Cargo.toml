@@ -1,0 +1,19 @@
+[package]
+name = "focusflow-app"
+description = "What every FocusFlow app shares above the store: edits, undo, and running sync. No UI."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+chrono.workspace = true
+focusflow-core.workspace = true
+focusflow-store.workspace = true
+focusflow-sync.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
