@@ -40,6 +40,7 @@ import androidx.compose.material.icons.outlined.EventBusy
 import androidx.compose.material.icons.outlined.Flag
 import androidx.compose.material.icons.outlined.Folder
 import androidx.compose.material.icons.outlined.PauseCircle
+import androidx.compose.material.icons.outlined.PrivacyTip
 import androidx.compose.material.icons.outlined.FormatListNumbered
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
@@ -64,6 +65,7 @@ import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextOverflow
@@ -286,6 +288,7 @@ private fun TagMenu(model: AppModel, l: TagLine, onClose: () -> Unit) {
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun MorePage(model: AppModel) {
+    val browser = LocalUriHandler.current
     var choosing by rememberSaveable { mutableStateOf(false) }
     val counts = read(model, model.focused?.id) { model.core.get<Counts>("counts") { put("focus", model.focused?.id) } } ?: Counts()
     val sync by model.sync.ui.collectAsStateWithLifecycle()
@@ -308,6 +311,10 @@ fun MorePage(model: AppModel) {
                     },
                 ) { model.open(Page.Sync) }
                 MoreLine(Icons.Outlined.DarkMode, "Theme", model.look.label) { choosing = true }
+                MoreLine(Icons.Outlined.PrivacyTip, "Privacy policy") {
+                    runCatching { browser.openUri("https://github.com/digitalku/focusflow/blob/main/PRIVACY.md") }
+                        .onFailure { model.tell("No browser to open it with") }
+                }
             }
         }
     }
