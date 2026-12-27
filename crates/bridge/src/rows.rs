@@ -60,6 +60,7 @@ pub fn task_row(m: &Model, id: Uuid, depth: u32, has_children: bool) -> Option<V
         "on_hold": views::project_on_hold(t),
         "nested": s.kind == Kind::Nested,
         "project": m.project_of(id).map(|p| p.title.clone()),
+        "project_id": s.project_id,
         "due": due,
         "overdue": s.overdue,
         "due_soon": s.due_soon,
@@ -127,6 +128,24 @@ pub fn inside(view: View, top: Item) -> View {
     View { sections }
 }
 
+/// Narrowed to the folder or project in focus. The Inbox stays whole: its
+/// tasks are in no project.
+pub fn focused(m: &Model, p: Perspective, view: View, focus: Option<Uuid>) -> View {
+    match focus.and_then(|id| Focus::of(&m.snap, id)) {
+        Some(f) if p != Perspective::Inbox => m.focus(view, f),
+        _ => view,
+    }
+}
+
+pub fn focus_name(m: &Model, id: Uuid) -> Value {
+    let (title, is_project) = match Focus::of(&m.snap, id) {
+        Some(Focus::Folder(f)) => (m.snap.folder(f).map(|f| &f.name), false),
+        Some(Focus::Project(p)) => (m.snap.task(p).map(|t| &t.title), true),
+        None => return Value::Null,
+    };
+    json!({ "id": id, "title": title, "is_project": is_project })
+}
+
 /// Remaining actions in a project, steps included.
 fn remaining_in(m: &Model, project: Uuid) -> usize {
     m.computed
@@ -137,9 +156,9 @@ fn remaining_in(m: &Model, project: Uuid) -> usize {
 }
 
 /// Folders and projects still to do, for the Projects page and pickers.
-pub fn outline(m: &Model) -> Value {
+pub fn outline(m: &Model, focus: Option<Uuid>) -> Value {
     let lines: Vec<Value> = m
-        .project_tree(None)
+        .project_tree(focus.and_then(|id| Focus::of(&m.snap, id)))
         .into_iter()
         .map(|l| {
             let id = l.item.id();
@@ -187,9 +206,9 @@ pub fn tags(m: &Model) -> Value {
 }
 
 /// The numbers beside Inbox, Forecast (overdue and today) and Flagged.
-pub fn counts(m: &Model) -> Value {
+pub fn counts(m: &Model, focus: Option<Uuid>) -> Value {
     let top = |p: Perspective, only_now: bool| {
-        m.view(p, Toggles::default())
+        focused(m, p, m.view(p, Toggles::default()), focus)
             .sections
             .iter()
             .filter(|s| !only_now || matches!(s.group, Some(Group::Overdue | Group::Today)))

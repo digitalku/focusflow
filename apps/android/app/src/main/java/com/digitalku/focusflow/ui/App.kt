@@ -63,6 +63,7 @@ import com.digitalku.focusflow.Tab
 import com.digitalku.focusflow.core.CoreError
 import com.digitalku.focusflow.core.Counts
 import kotlinx.coroutines.flow.collectLatest
+import kotlinx.serialization.json.put
 
 /** Read from the core now and after every change; null until the first answer. */
 @Composable
@@ -94,6 +95,7 @@ fun FocusFlowApp(model: AppModel) {
             if (r == SnackbarResult.ActionPerformed && m.step != null) model.undo(m.step)
         }
     }
+    LaunchedEffect(model.revision, model.focused) { model.checkFocus() }
     BackHandler(enabled = model.canGoBack) { model.back() }
 
     val holder = rememberSaveableStateHolder()
@@ -200,7 +202,7 @@ private class TabLook(val tab: Tab, val selected: Boolean, val icon: @Composable
 
 @Composable
 private fun tabLooks(model: AppModel): List<TabLook> {
-    val counts = read(model) { model.core.get<Counts>("counts") } ?: Counts()
+    val counts = read(model, model.focused?.id) { model.core.get<Counts>("counts") { put("focus", model.focused?.id) } } ?: Counts()
     val sync by model.sync.ui.collectAsStateWithLifecycle()
     val current = (model.pages.first() as? Page.Home)?.tab
     return Tab.entries.map { tab ->

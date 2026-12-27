@@ -107,6 +107,12 @@ class AppModel(app: Application) : AndroidViewModel(app) {
     var look by mutableStateOf(prefs.getString("look", null).let { key -> Look.entries.find { it.key == key } } ?: Look.System)
         private set
 
+    /** The folder or project in focus: the lists show only what is in it. Kept on this device. */
+    var focused by mutableStateOf(
+        prefs.getString("focus", null)?.let { Ref(it, prefs.getString("focus.title", null).orEmpty(), prefs.getBoolean("focus.project", true)) },
+    )
+        private set
+
     val pages = mutableStateListOf<Page>(Page.Home(Tab.Inbox))
 
     /** Goes up whenever the data may have changed; lists read again. */
@@ -119,7 +125,7 @@ class AppModel(app: Application) : AndroidViewModel(app) {
     /** The new task being written in the list, in its own row. */
     var row by mutableStateOf<NewRow?>(null)
 
-    /** The task opened last from this list: a new one goes below it. */
+    /** The task open beside this list: a new one goes below it. */
     var selected by mutableStateOf<String?>(null)
         private set
 
@@ -140,6 +146,31 @@ class AppModel(app: Application) : AndroidViewModel(app) {
 
     init {
         viewModelScope.launch { sync.arrived.drop(1).collect { revision++ } }
+    }
+
+    /** Focus on a folder or project, or on nothing. */
+    fun focusOn(to: Ref?) {
+        if (to?.id != focused?.id) {
+            endRow()
+            kept = emptySet()
+        }
+        focused = to
+        prefs.edit {
+            putString("focus", to?.id)
+            putString("focus.title", to?.title)
+            putBoolean("focus.project", to?.isProject == true)
+        }
+    }
+
+    /** Take over a new name of what is in focus. Once it is gone, the focus ends. */
+    suspend fun checkFocus() {
+        val f = focused ?: return
+        try {
+            val now = core.get<Ref?>("focused") { put("id", f.id) }
+            if (now != f && focused == f) focusOn(now)
+        } catch (e: CoreError) {
+            tell(e.message.orEmpty())
+        }
     }
 
     fun choose(look: Look) {
@@ -208,11 +239,10 @@ class AppModel(app: Application) : AndroidViewModel(app) {
     fun back() {
         if (pages.last() !is Page.Editor) endRow()
         if (pages.size > 1) {
-            if (pages.last() !is Page.Editor) {
-                kept = emptySet()
-                selected = null
-            }
+            if (pages.last() !is Page.Editor) kept = emptySet()
             pages.removeAt(pages.lastIndex)
+            // Selected only while it is open.
+            if (openTask == null) selected = null
         } else {
             select(Tab.Inbox)
         }

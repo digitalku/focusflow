@@ -1,16 +1,19 @@
 package com.digitalku.focusflow.ui
 
 import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.scrollBy
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.RowScope
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListScope
 import androidx.compose.foundation.lazy.LazyListState
@@ -20,6 +23,7 @@ import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Search
+import androidx.compose.material.icons.outlined.CenterFocusStrong
 import androidx.compose.material.icons.outlined.Edit
 import androidx.compose.material.icons.outlined.Tune
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -33,6 +37,7 @@ import androidx.compose.material3.SegmentedButton
 import androidx.compose.material3.SegmentedButtonDefaults
 import androidx.compose.material3.SingleChoiceSegmentedButtonRow
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.runtime.Composable
@@ -43,6 +48,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.runtime.withFrameNanos
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.style.TextOverflow
@@ -74,6 +80,7 @@ fun PageFrame(
     actions: @Composable RowScope.() -> Unit = {},
     onAdd: (() -> Unit)? = null,
     addLabel: String = "New task",
+    showFocus: Boolean = false,
     content: @Composable () -> Unit,
 ) {
     val sync by model.sync.ui.collectAsStateWithLifecycle()
@@ -96,18 +103,42 @@ fun PageFrame(
         },
         contentWindowInsets = androidx.compose.foundation.layout.WindowInsets(0),
     ) { pad ->
-        val inner = Modifier.padding(pad).fillMaxSize()
-        if (sync.on) {
-            PullToRefreshBox(
-                isRefreshing = pulled && sync.running,
-                onRefresh = { pulled = true; model.sync.syncSoon() },
-                modifier = inner,
-            ) { content() }
-        } else {
-            Box(inner) { content() }
+        val focused = model.focused.takeIf { showFocus }
+        Column(Modifier.padding(pad).fillMaxSize()) {
+            if (focused != null) FocusBar(focused) { model.focusOn(null) }
+            val inner = Modifier.weight(1f).fillMaxWidth()
+            if (sync.on) {
+                PullToRefreshBox(
+                    isRefreshing = pulled && sync.running,
+                    onRefresh = { pulled = true; model.sync.syncSoon() },
+                    modifier = inner,
+                ) { content() }
+            } else {
+                Box(inner) { content() }
+            }
         }
     }
 }
+
+/** What the lists are narrowed to, and the way out. */
+@Composable
+private fun FocusBar(on: Ref, onEnd: () -> Unit) {
+    val ink = MaterialTheme.colorScheme.onSecondaryContainer
+    Row(
+        Modifier.fillMaxWidth().background(MaterialTheme.colorScheme.secondaryContainer).padding(start = 20.dp, end = 4.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Icon(Icons.Outlined.CenterFocusStrong, null, Modifier.size(20.dp), tint = ink)
+        Text(
+            "Focus: ${on.title.ifEmpty { "Untitled" }}", Modifier.weight(1f).padding(horizontal = 12.dp),
+            color = ink, maxLines = 1, overflow = TextOverflow.Ellipsis,
+        )
+        TextButton(onEnd) { Text("Unfocus") }
+    }
+}
+
+@Composable
+fun FocusEmpty(on: Ref) = Empty("Nothing here in “${on.title}”", "Focus is on. Tap Unfocus to see everything again.")
 
 @Composable
 fun BackButton(model: AppModel, close: Boolean = false, list: Boolean = false) {
@@ -152,7 +183,9 @@ fun ListPage(model: AppModel, view: String, title: String, project: String? = nu
     val inside = project ?: tag
     val show = model.show(view)
     val kept = model.kept
-    val data = read(model, view, inside, show, kept) {
+    // The Inbox and the page of one project always show everything in them.
+    val focused = model.focused.takeIf { view != "inbox" && project == null }
+    val data = read(model, view, inside, show, kept, focused?.id) {
         model.core.get<ViewData>("view") {
             put("view", view)
             putJsonObject("show") {
@@ -162,6 +195,7 @@ fun ListPage(model: AppModel, view: String, title: String, project: String? = nu
             }
             put("kept", JsonArray(kept.map(::JsonPrimitive)))
             put("inside", inside)
+            put("focus", focused?.id)
         }
     }
     // The project may have been renamed since the page opened.
@@ -175,7 +209,8 @@ fun ListPage(model: AppModel, view: String, title: String, project: String? = nu
     val outline = view == "inbox" || project != null
     val add = { below: RowData? ->
         val d = Draft(
-            parent = project?.let { Ref(it, name, isProject = true) },
+            // Focused on a project: in it, so that it stays in sight.
+            parent = project?.let { Ref(it, name, isProject = true) } ?: focused?.takeIf { it.isProject },
             tags = listOfNotNull(tag?.let { TagRef(it, title) }),
             flagged = view == "flagged",
             start = if (view == "forecast") LocalDate.now().toString() else null,
@@ -199,6 +234,7 @@ fun ListPage(model: AppModel, view: String, title: String, project: String? = nu
         onAdd = if (view == "completed" || model.row != null) null else ({
             add(data?.sections?.firstNotNullOfOrNull { s -> s.rows.find { it.isTask && it.id == model.selected } })
         }),
+        showFocus = focused != null,
     ) {
         if (data == null) return@PageFrame
         val row = model.row
@@ -217,7 +253,7 @@ fun ListPage(model: AppModel, view: String, title: String, project: String? = nu
             if (!writing && data.sections.all { it.rows.isEmpty() }) {
                 item {
                     val (head, hint) = emptyText(view, inside != null)
-                    Empty(head, hint)
+                    if (focused != null) FocusEmpty(focused) else Empty(head, hint)
                 }
             }
             taskSections(

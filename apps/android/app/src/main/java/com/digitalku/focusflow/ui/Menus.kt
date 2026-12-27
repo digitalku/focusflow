@@ -17,6 +17,7 @@ import androidx.compose.material.icons.automirrored.outlined.FormatIndentIncreas
 import androidx.compose.material.icons.outlined.ArrowDownward
 import androidx.compose.material.icons.outlined.ArrowUpward
 import androidx.compose.material.icons.outlined.Block
+import androidx.compose.material.icons.outlined.CenterFocusStrong
 import androidx.compose.material.icons.outlined.Delete
 import androidx.compose.material.icons.outlined.Add
 import androidx.compose.material.icons.outlined.Edit
@@ -48,6 +49,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.digitalku.focusflow.AppModel
 import com.digitalku.focusflow.Page
+import com.digitalku.focusflow.core.Ref
 import com.digitalku.focusflow.core.RowData
 import kotlinx.serialization.json.put
 
@@ -83,6 +85,16 @@ fun AppModel.place(id: String, side: String, target: String, folder: Boolean = f
         put("target", target)
         put("target_what", if (targetFolder) "folder" else "task")
     }
+
+/** Focus on a folder or project, or end it when it is the one in focus. */
+@Composable
+fun FocusLine(model: AppModel, to: Ref, text: String, onClose: () -> Unit) {
+    val on = model.focused?.id == to.id
+    MenuLine(Icons.Outlined.CenterFocusStrong, if (on) "Unfocus" else text) {
+        model.focusOn(if (on) null else to)
+        onClose()
+    }
+}
 
 /** Long press on a task. */
 @Composable
@@ -131,6 +143,10 @@ fun TaskMenu(model: AppModel, row: RowData, near: Siblings, onAdd: (() -> Unit)?
                     model.act("outdent") { put("id", row.id) }
                 })
             }
+        }
+        row.projectId?.let {
+            val name = if (row.isProject) row.title else row.project.orEmpty()
+            FocusLine(model, Ref(it, name, isProject = true), if (row.isProject) "Focus on this project" else "Focus on its project", onClose)
         }
         if (!row.done) MenuLine(Icons.Outlined.Block, "Drop: I will not do this", onClick = run { model.setStatus(row.id, "dropped") })
         if (!row.isProject) {

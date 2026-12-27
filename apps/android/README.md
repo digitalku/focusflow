@@ -38,16 +38,22 @@ and the open task are side by side, split in the middle of the screen, where a
 foldable folds. Folding or turning the device does not restart the page.
 
 The add button opens a row in the list, with the rules of + on Linux: right
-under the selected task (the one opened last from this list), in its project and
-with its start and due dates; at the end when nothing is selected. Enter adds the
+under the selected task (the one open beside the list on a wide screen, or the one
+long pressed for New task below), in its project and with its start and due dates;
+at the end when nothing is selected. Enter adds the
 task and opens the next row under it. Leaving the row keeps what is written.
 Quick entry, a sheet of its own, opens from its button at the top, the New task
-shortcut, and text shared from another app.
+shortcut, and text shared from another app. It closes once the task is added.
+
+Long press a project, a folder or a task to focus on it (for a task: on its
+project), with the rules of Linux: every list but the Inbox and the search shows
+only what is in it, and new tasks go into the project in focus. The bar at the
+top ends it. It is kept on this device.
 
 More > Theme follows the system, or stays light or dark. It is kept on this
 device and is not synced.
 
 ## Not here yet
 
-Quick filter and Focus, default tags of a project, selecting several tasks,
+Quick filter, default tags of a project, selecting several tasks,
 backup and restore to a file, a home-screen widget, reminders.

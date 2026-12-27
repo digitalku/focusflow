@@ -36,6 +36,7 @@ data class RowData(
     @SerialName("on_hold") val onHold: Boolean = false,
     val nested: Boolean = false,
     val project: String? = null,
+    @SerialName("project_id") val projectId: String? = null,
     val due: String? = null,
     val overdue: Boolean = false,
     @SerialName("due_soon") val dueSoon: Boolean = false,

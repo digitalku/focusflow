@@ -217,3 +217,43 @@ fn a_cancelled_sign_in_ends() {
     let r = a.ok(json!({"cmd": "sign_in_wait"}));
     assert_eq!(r["cancelled"], true);
 }
+
+#[test]
+fn focus_narrows_all_but_the_inbox() {
+    let a = app();
+    let work = a.id(json!({"cmd": "add_folder", "name": "Work"}));
+    let acme = a.id(json!({"cmd": "add_project", "name": "Acme", "folder": work}));
+    let house = a.id(json!({"cmd": "add_project", "name": "House"}));
+    let call = a.id(json!({"cmd": "add", "title": "call", "parent": acme, "flagged": true}));
+    a.id(json!({"cmd": "add", "title": "paint", "parent": house, "flagged": true}));
+    a.id(json!({"cmd": "add", "title": "milk", "flagged": true}));
+
+    let view = |v: &str, f: &Value| a.titles(json!({"cmd": "view", "view": v, "focus": f}));
+    assert_eq!(view("flagged", &Value::Null).len(), 3);
+    assert_eq!(view("flagged", &work), ["call"]);
+    assert_eq!(view("flagged", &house), ["paint"]);
+    assert_eq!(view("inbox", &house), ["milk"]);
+    // The page of a project opened from the search, outside the focus.
+    let page = json!({"cmd": "view", "view": "projects", "inside": acme, "focus": house});
+    assert_eq!(a.titles(page), ["call"]);
+
+    let names = |f: &Value| -> Vec<Value> {
+        let lines = a.ok(json!({"cmd": "outline", "focus": f}));
+        let lines = lines.as_array().unwrap();
+        lines.iter().map(|l| l["name"].clone()).collect()
+    };
+    assert_eq!(names(&work), ["Work", "Acme"]);
+    assert_eq!(names(&house), ["House"]);
+    let counts = a.ok(json!({"cmd": "counts", "focus": work}));
+    assert_eq!(
+        (&counts["flagged"], &counts["inbox"]),
+        (&json!(1), &json!(1))
+    );
+
+    let named = |id: &Value| a.ok(json!({"cmd": "focused", "id": id}));
+    assert_eq!(named(&work)["title"], "Work");
+    assert_eq!(named(&acme)["is_project"], true);
+    assert_eq!(named(&call), Value::Null);
+    a.ok(json!({"cmd": "delete", "id": house}));
+    assert_eq!(named(&house), Value::Null);
+}

@@ -38,7 +38,6 @@ import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -88,27 +87,23 @@ fun NewTaskRow(model: AppModel) {
     }
 }
 
-/** Quick entry: a new task from outside the lists. Stays open after adding one, for the next. */
+/** Quick entry: a new task from outside the lists. Closes once it is added. */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun QuickAdd(model: AppModel, start: Draft) {
     var d by remember(start) { mutableStateOf(start) }
-    var added by remember(start) { mutableIntStateOf(0) }
     val add = {
-        if (d.title.isNotBlank()) {
+        // Only once, also when Enter comes twice.
+        if (d.title.isNotBlank() && model.draft != null) {
+            model.draft = null
             model.add(d)
-            d = Draft(parent = d.parent, tags = d.tags)
-            added++
         }
     }
     ModalBottomSheet({ model.draft = null }, sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)) {
         Column(Modifier.padding(start = 8.dp, end = 8.dp, bottom = 12.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Box(Modifier.weight(1f)) {
-                    TitleField(
-                        d.title, if (added == 0) "New task" else "${count(added, "task")} added. Next?",
-                        MaterialTheme.typography.titleMedium, add,
-                    ) { d = d.copy(title = it) }
+                    TitleField(d.title, "New task", MaterialTheme.typography.titleMedium, add) { d = d.copy(title = it) }
                 }
                 AddButton(add, enabled = d.title.isNotBlank())
             }

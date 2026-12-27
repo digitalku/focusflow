@@ -75,6 +75,7 @@ import com.digitalku.focusflow.Page
 import com.digitalku.focusflow.core.Counts
 import com.digitalku.focusflow.core.DeletedLine
 import com.digitalku.focusflow.core.OutlineLine
+import com.digitalku.focusflow.core.Ref
 import com.digitalku.focusflow.core.TagLine
 import com.digitalku.focusflow.core.ViewData
 import java.text.DateFormat
@@ -83,7 +84,8 @@ import kotlinx.serialization.json.put
 
 @Composable
 fun ProjectsPage(model: AppModel) {
-    val lines = read(model) { model.core.get<List<OutlineLine>>("outline") }
+    val focused = model.focused
+    val lines = read(model, focused?.id) { model.core.get<List<OutlineLine>>("outline") { put("focus", focused?.id) } }
     var adding by remember { mutableStateOf<String?>(null) }
     var menu by remember { mutableStateOf<OutlineLine?>(null) }
     PageFrame(
@@ -93,11 +95,12 @@ fun ProjectsPage(model: AppModel) {
             SearchButton(model)
             IconButton({ adding = "folder" }) { Icon(Icons.Outlined.CreateNewFolder, "New folder") }
         },
-        onAdd = { adding = "project" }, addLabel = "New project",
+        onAdd = { adding = "project" }, addLabel = "New project", showFocus = true,
     ) {
         if (lines == null) return@PageFrame
         LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(bottom = 96.dp)) {
-            if (lines.isEmpty()) item { Empty("No projects yet", "A project is an outcome that takes more than one task.") }
+            if (lines.isEmpty() && focused != null) item { FocusEmpty(focused) }
+            else if (lines.isEmpty()) item { Empty("No projects yet", "A project is an outcome that takes more than one task.") }
             items(lines, key = { it.id }) { l ->
                 OutlineRow(l, { if (l.folder) menu = l else model.open(Page.Project(l.id, l.name)) }, { menu = l })
             }
@@ -105,10 +108,17 @@ fun ProjectsPage(model: AppModel) {
     }
     when (adding) {
         "project" -> NameDialog("New project", onClose = { adding = null }) { name ->
-            model.act("add_project", then = { r -> r.id?.let { model.open(Page.Project(it, name)) } }) { put("name", name) }
+            model.act("add_project", then = { r -> r.id?.let { model.open(Page.Project(it, name)) } }) {
+                put("name", name)
+                // In the folder in focus, so that it stays in sight.
+                put("folder", focused?.takeIf { !it.isProject }?.id)
+            }
         }
         "folder" -> NameDialog("New folder", onClose = { adding = null }) { name ->
-            model.act("add_folder") { put("name", name) }
+            model.act("add_folder") {
+                put("name", name)
+                put("parent", focused?.takeIf { !it.isProject }?.id)
+            }
         }
     }
     menu?.let { OutlineMenu(model, it, lines.orEmpty()) { menu = null } }
@@ -181,6 +191,7 @@ private fun OutlineMenu(model: AppModel, l: OutlineLine, all: List<OutlineLine>,
             MenuLine(Icons.Outlined.Edit, "Edit", onClick = run { model.open(Page.Editor(l.id)) })
             MenuLine(Icons.AutoMirrored.Outlined.DriveFileMove, "Move to folder…") { step = "move" }
         }
+        FocusLine(model, Ref(l.id, l.name, isProject = !l.folder), "Focus on this ${if (l.folder) "folder" else "project"}", onClose)
         before?.let { b ->
             MenuLine(Icons.Outlined.ArrowUpward, "Move up", onClick = run { model.place(l.id, "before", b.id, l.folder, b.folder) })
         }
@@ -276,7 +287,7 @@ private fun TagMenu(model: AppModel, l: TagLine, onClose: () -> Unit) {
 @Composable
 fun MorePage(model: AppModel) {
     var choosing by rememberSaveable { mutableStateOf(false) }
-    val counts = read(model) { model.core.get<Counts>("counts") } ?: Counts()
+    val counts = read(model, model.focused?.id) { model.core.get<Counts>("counts") { put("focus", model.focused?.id) } } ?: Counts()
     val sync by model.sync.ui.collectAsStateWithLifecycle()
     PageFrame(model, "More", actions = { QuickEntryButton(model); SearchButton(model) }) {
         LazyColumn(Modifier.fillMaxSize()) {

@@ -72,13 +72,24 @@ pub enum Cmd {
         kept: HashSet<Uuid>,
         /// With `projects` or `tags`: only what is inside this one.
         inside: Option<Uuid>,
+        /// The folder or project in focus. The Inbox and the page of one
+        /// project do not use it.
+        focus: Option<Uuid>,
     },
     Search {
         query: String,
     },
-    Outline,
+    Outline {
+        focus: Option<Uuid>,
+    },
     Tags,
-    Counts,
+    Counts {
+        focus: Option<Uuid>,
+    },
+    /// The name of the folder or project in focus; `null` when it is gone.
+    Focused {
+        id: Uuid,
+    },
     Deleted,
     Task {
         id: Uuid,
@@ -337,6 +348,7 @@ pub fn run(m: &mut Model, c: Cmd) -> Answer {
             show,
             kept,
             inside,
+            focus,
         } => {
             let p = match view {
                 View::Inbox => Perspective::Inbox,
@@ -348,6 +360,10 @@ pub fn run(m: &mut Model, c: Cmd) -> Answer {
                 View::Completed => Perspective::Completed,
             };
             let mut v = m.view_keeping(p, toggles(&show), &kept);
+            let own_page = matches!(p, Perspective::Projects) && inside.is_some();
+            if !own_page {
+                v = rows::focused(m, p, v, focus);
+            }
             if let Some(id) = inside {
                 let top = if m.snap.tag(id).is_some() {
                     Item::Tag(id)
@@ -362,9 +378,10 @@ pub fn run(m: &mut Model, c: Cmd) -> Answer {
             Ok(rows::view_json(m, &v))
         }
         Cmd::Search { query } => Ok(rows::view_json(m, &m.search(&query))),
-        Cmd::Outline => Ok(rows::outline(m)),
+        Cmd::Outline { focus } => Ok(rows::outline(m, focus)),
         Cmd::Tags => Ok(rows::tags(m)),
-        Cmd::Counts => Ok(rows::counts(m)),
+        Cmd::Counts { focus } => Ok(rows::counts(m, focus)),
+        Cmd::Focused { id } => Ok(rows::focus_name(m, id)),
         Cmd::Deleted => Ok(json!(
             m.recently_deleted()
                 .map_err(say)?
