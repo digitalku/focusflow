@@ -37,6 +37,17 @@
     <control>pointing</control>
   </supports>
   <releases>
+    <release version="0.2.5" date="2027-01-01">
+      <description>
+        <p>Subtasks can have their own start and due dates.</p>
+        <ul>
+          <li>A subtask without dates follows the task it is in, as before. Pick a date to give it its own, and Clear to make it follow again.</li>
+          <li>Forecast lists a subtask that has its own date.</li>
+          <li>Right click a task and choose Go to Task in Project, or press g, to see it in its project.</li>
+          <li>Adding a task next to a subtask adds another subtask beside it, in every view.</li>
+        </ul>
+      </description>
+    </release>
     <release version="0.2.4" date="2026-12-24">
       <description>
         <p>Fixes the list jumping to the top when you check off an action, and adds undo.</p>
