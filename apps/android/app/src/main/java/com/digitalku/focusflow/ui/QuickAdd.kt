@@ -149,11 +149,8 @@ private fun TitleField(text: String, hint: String, style: TextStyle, onAdd: () -
 private fun DraftFields(model: AppModel, d: Draft, modifier: Modifier, onChange: (Draft) -> Unit) {
     var picking by remember { mutableStateOf<String?>(null) }
     FlowRow(modifier, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-        // Inside another task it follows that one's dates.
-        if (d.parent?.isProject != false) {
-            Pick(Icons.Outlined.PlayCircle, d.start?.let { "Starts ${shortDate(it)}" } ?: "Start", d.start != null) { picking = "start" }
-            Pick(Icons.Outlined.Event, d.due?.let { "Due ${shortDate(it)}" } ?: "Due", d.due != null) { picking = "due" }
-        }
+        Pick(Icons.Outlined.PlayCircle, d.start?.let { "Starts ${shortDate(it)}" } ?: "Start", d.start != null) { picking = "start" }
+        Pick(Icons.Outlined.Event, d.due?.let { "Due ${shortDate(it)}" } ?: "Due", d.due != null) { picking = "due" }
         Pick(Icons.Outlined.Folder, d.parent?.title ?: "Inbox", true) { picking = "parent" }
         Pick(
             Icons.AutoMirrored.Outlined.Label, if (d.tags.isEmpty()) "Tags" else d.tags.joinToString { it.name }, d.tags.isNotEmpty(),

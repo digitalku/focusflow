@@ -1,6 +1,6 @@
 //! Repeating tasks (domain-model §7).
 
-use chrono::NaiveDate;
+use chrono::{NaiveDate, TimeDelta};
 
 use crate::ids::{copied_child_id, next_occurrence_id, task_tag_id};
 use crate::model::{Repeat, RepeatFrom, Task, TaskStatus, TaskTag};
@@ -96,7 +96,13 @@ pub fn spawn_next_occurrence(
 
     let index = TreeIndex::build(snap);
     let mut copies = vec![next];
-    copy_subtree(snap, &index, old.id, next_id, ctx, &mut copies);
+    // Its subtasks' own dates move as far as it does.
+    let shift = match (old.start_date, old.due_date, due) {
+        (Some(from), _, _) => start - from,
+        (None, Some(from), Some(to)) => to - from,
+        _ => start - ctx.today,
+    };
+    copy_subtree(snap, &index, old.id, next_id, shift, ctx, &mut copies);
     let mut links = Vec::new();
     for (orig, copy) in std::iter::once(old.id)
         .chain(index_descendants(&index, old.id))
@@ -144,6 +150,7 @@ fn copy_subtree(
     index: &TreeIndex,
     orig: uuid::Uuid,
     new_parent: uuid::Uuid,
+    shift: TimeDelta,
     ctx: &OpContext,
     out: &mut Vec<Task>,
 ) {
@@ -151,14 +158,14 @@ fn copy_subtree(
         let Some(t) = snap.task(child) else { continue };
         let copy_id = copied_child_id(new_parent, child);
         let mut c = reset_copy(t, copy_id, Some(new_parent), ctx);
-        // Nested actions never store dates, energy or repeat (§4).
-        c.start_date = None;
-        c.due_date = None;
+        c.start_date = t.start_date.and_then(|d| d.checked_add_signed(shift));
+        c.due_date = t.due_date.and_then(|d| d.checked_add_signed(shift));
+        // Nested actions never store energy or repeat (§4).
         c.energy = None;
         c.repeat = None;
         c.series_id = None;
         out.push(c);
-        copy_subtree(snap, index, child, copy_id, ctx, out);
+        copy_subtree(snap, index, child, copy_id, shift, ctx, out);
     }
 }
 

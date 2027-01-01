@@ -750,9 +750,11 @@ fn build_all(ctx: &Ctx<'_>, p: Perspective, toggles: Toggles) -> View {
                 let Some((_, s)) = ctx.listed(t.id) else {
                     continue;
                 };
-                // Dates are set on projects, top-level actions and Inbox items;
-                // nested actions follow them and come along as their subtree.
-                if s.kind == Kind::Nested || !ctx.remaining(t.id, s) {
+                // A nested action without dates of its own follows the action
+                // it is in and comes along in that one's subtree.
+                let follows =
+                    s.kind == Kind::Nested && t.start_date.is_none() && t.due_date.is_none();
+                if follows || !ctx.remaining(t.id, s) {
                     continue;
                 }
                 let Some(g) = ctx.forecast_group(t.id) else {

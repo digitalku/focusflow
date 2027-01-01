@@ -95,18 +95,38 @@ fn start_is_the_later_and_due_the_earlier_of_action_and_project() {
 }
 
 #[test]
-fn nested_actions_ignore_their_own_stored_dates_and_energy() {
+fn nested_actions_may_have_dates_but_not_energy_of_their_own() {
     let mut k = Kit::new();
     let top = k.action(None, "top");
     k.t(top).energy = Some(Energy::High);
+    k.t(top).start_date = Some(d(2027, 1, 3));
     k.t(top).due_date = Some(d(2027, 1, 9));
-    let child = k.action(Some(top), "child");
-    // Invalid data: a nested action never stores these. They are ignored.
-    k.t(child).energy = Some(Energy::Low);
-    k.t(child).due_date = Some(d(2027, 1, 2));
-    let c = run(&k, d(2027, 1, 1));
-    assert_eq!(c.get(child).unwrap().effective_energy, Some(Energy::High));
-    assert_eq!(c.get(child).unwrap().effective_due, Some(d(2027, 1, 9)));
+    let plain = k.action(Some(top), "plain");
+    let own = k.action(Some(top), "own");
+    k.t(own).start_date = Some(d(2027, 1, 5));
+    k.t(own).due_date = Some(d(2027, 1, 7));
+    // Invalid data: a nested action never stores energy. It is ignored.
+    k.t(own).energy = Some(Energy::Low);
+    let below = k.action(Some(own), "below");
+    let wide = k.action(Some(top), "wide");
+    k.t(wide).start_date = Some(d(2027, 1, 1));
+    k.t(wide).due_date = Some(d(2027, 1, 20));
+    let c = run(&k, d(2027, 1, 4));
+    let dates = |id| {
+        let s = c.get(id).unwrap();
+        (s.effective_start.unwrap(), s.effective_due.unwrap())
+    };
+    assert_eq!(dates(plain), (d(2027, 1, 3), d(2027, 1, 9)));
+    assert_eq!(dates(own), (d(2027, 1, 5), d(2027, 1, 7)));
+    assert_eq!(
+        dates(below),
+        dates(own),
+        "follows the nearest one with dates"
+    );
+    assert_eq!(dates(wide), dates(top), "never outside its parent's");
+    assert_eq!(c.get(own).unwrap().effective_energy, Some(Energy::High));
+    assert_eq!(status(&c, own), Status::Deferred);
+    assert_eq!(status(&c, plain), Status::Available);
 }
 
 #[test]

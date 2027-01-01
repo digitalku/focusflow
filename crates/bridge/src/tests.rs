@@ -86,12 +86,12 @@ fn a_new_task_goes_below_the_selected_one() {
         (&b["start"], &b["due"]),
         (&json!("2030-01-01"), &json!("2030-01-02"))
     );
-    // Beside a step: a step too in its own order, else an action of the project.
-    let b = below(&step, true);
-    assert_eq!((&b["parent"]["id"], &b["after"]), (&one, &step));
-    let b = below(&step, false);
-    assert_eq!((&b["parent"]["id"], &b["after"]), (&p, &one));
-    assert_eq!(b["due"], "2030-01-02");
+    // Beside a step: a step of the same task, in every view.
+    for outline in [true, false] {
+        let b = below(&step, outline);
+        assert_eq!((&b["parent"]["id"], &b["after"]), (&one, &step));
+        assert_eq!(b["due"], Value::Null, "it follows, as the step does");
+    }
     // A project: in it, last, without dates.
     let b = below(&p, true);
     assert_eq!(
@@ -116,16 +116,33 @@ fn a_new_task_goes_below_the_selected_one() {
 }
 
 #[test]
-fn a_nested_action_has_no_dates_of_its_own() {
+fn a_nested_action_follows_until_it_has_dates_of_its_own() {
     let a = app();
-    let top = a.id(json!({"cmd": "add", "title": "top", "due": "2030-01-02"}));
+    let top = a.id(json!({"cmd": "add", "title": "top", "due": "2030-01-20"}));
     let step = a.id(json!({"cmd": "add", "title": "step", "parent": top}));
-    let t = a.ok(json!({"cmd": "task", "id": step}));
-    assert_eq!(t["owns_dates"], false);
-    assert_eq!(t["due"], "2030-01-02");
+    let task = || a.ok(json!({"cmd": "task", "id": step}));
+    let set = |due: Value| a.ok(json!({"cmd": "edit", "id": step, "set": {"due": due}}));
+    let t = task();
+    assert_eq!(
+        (&t["due"], &t["due_follows"]),
+        (&json!("2030-01-20"), &json!(true))
+    );
+    assert_eq!(
+        (&t["start"], &t["start_follows"]),
+        (&Value::Null, &json!(false))
+    );
+    set(json!("2030-01-10"));
+    let t = task();
+    assert_eq!(
+        (&t["due"], &t["due_follows"]),
+        (&json!("2030-01-10"), &json!(false))
+    );
+    set(Value::Null);
+    assert_eq!(task()["due"], "2030-01-20");
+    // Energy is still its top-level action's.
+    assert_eq!(t["owns_energy"], false);
     assert!(
-        a.raw(json!({"cmd": "edit", "id": step, "set": {"due": "2030-02-02"}}))["error"]
-            .is_string()
+        a.raw(json!({"cmd": "edit", "id": step, "set": {"energy": "low"}}))["error"].is_string()
     );
 }
 

@@ -1,7 +1,6 @@
 //! What the lists and the editor show, as JSON. Dates go out as
 //! `2026-12-18`; the app words them.
 
-use chrono::NaiveDate;
 use focusflow_app::model::Model;
 use focusflow_core::compute::{Kind, Status};
 use focusflow_core::model::{FolderStatus, ProjectStatus, Tag, TagStatus, TaskStatus};
@@ -38,13 +37,11 @@ fn tag_json(t: &Tag) -> Value {
 pub fn task_row(m: &Model, id: Uuid, depth: u32, has_children: bool) -> Option<Value> {
     let t = m.snap.task(id)?;
     let s = m.computed.get(id)?;
-    // Dates show where they are set; nested rows under a dated row would only
-    // repeat them.
-    let own_dates = s.kind != Kind::Nested || depth == 0;
-    let due = s.effective_due.filter(|_| own_dates && s.is_remaining());
+    let (show_start, show_due) = m.row_shows_dates(id, depth);
+    let due = s.effective_due.filter(|_| show_due && s.is_remaining());
     let start = s
         .effective_start
-        .filter(|_| own_dates && s.status == Status::Deferred);
+        .filter(|_| show_start && s.status == Status::Deferred);
     Some(json!({
         "type": "task",
         "id": id,
@@ -224,7 +221,7 @@ pub fn counts(m: &Model, focus: Option<Uuid>) -> Value {
 }
 
 /// Where a task added next to `id` goes, as + does on Linux: right under it
-/// with the dates of its top-level action. For a project: its last action.
+/// with its dates. For a project: its last action.
 pub fn new_below(m: &Model, id: Uuid, outline: bool) -> Value {
     let Some(t) = m.snap.task(id) else {
         return Value::Null;
@@ -236,20 +233,13 @@ pub fn new_below(m: &Model, id: Uuid, outline: bool) -> Value {
     if t.is_project() {
         return json!({ "parent": place(id) });
     }
-    let state = m.computed.get(id);
-    let top = state.and_then(|s| s.top_level_id).unwrap_or(id);
-    let (parent, after) = if outline {
-        (t.parent_id, id)
-    } else {
-        // Its project (or the Inbox), right after its action.
-        (state.and_then(|s| s.project_id), top)
-    };
-    let top = m.snap.task(top);
+    let (parent, after) = m.place_beside(id, outline);
+    let beside = m.snap.task(after);
     json!({
         "parent": parent.and_then(place),
         "after": after,
-        "start": top.and_then(|t| t.start_date),
-        "due": top.and_then(|t| t.due_date),
+        "start": beside.and_then(|t| t.start_date),
+        "due": beside.and_then(|t| t.due_date),
     })
 }
 
@@ -258,9 +248,10 @@ pub fn task_detail(m: &Model, id: Uuid) -> Value {
     let (Some(t), Some(s)) = (m.snap.task(id), m.computed.get(id)) else {
         return Value::Null;
     };
-    let owns = m.owns_dates(id);
-    let date =
-        |own: Option<NaiveDate>, followed: Option<NaiveDate>| if owns { own } else { followed };
+    let owns_energy = m.owns_energy(id);
+    let Some((start, due)) = m.dates(id) else {
+        return Value::Null;
+    };
     let steps: Vec<Value> = if t.is_project() {
         Vec::new()
     } else {
@@ -290,10 +281,12 @@ pub fn task_detail(m: &Model, id: Uuid) -> Value {
         "flagged": t.flagged,
         "project_role": project,
         "sequential": t.sequential,
-        "owns_dates": owns,
-        "start": date(t.start_date, s.effective_start),
-        "due": date(t.due_date, s.effective_due),
-        "energy": if owns { t.energy } else { s.effective_energy },
+        "start": start.date,
+        "start_follows": start.follows,
+        "due": due.date,
+        "due_follows": due.follows,
+        "owns_energy": owns_energy,
+        "energy": if owns_energy { t.energy } else { s.effective_energy },
         "may_repeat": may_repeat(&m.snap, t),
         "repeat": t.repeat,
         "parent": m.snap.parent_of(t).map(|p| json!({

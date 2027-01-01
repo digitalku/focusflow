@@ -197,12 +197,10 @@ pub fn task_row(
     let t = m.snap.task(id)?;
     let s = m.computed.get(id)?;
     let today = m.today;
-    // Dates show where they are set; nested rows under a dated row would only
-    // repeat them.
-    let own_dates = s.kind != Kind::Nested || depth == 0;
+    let (show_start, show_due) = m.row_shows_dates(id, depth);
     let due = s
         .effective_due
-        .filter(|_| own_dates && s.is_remaining())
+        .filter(|_| show_due && s.is_remaining())
         .map(|d| {
             let class = if s.overdue {
                 DueClass::Overdue
@@ -215,7 +213,7 @@ pub fn task_row(
         });
     let starts = s
         .effective_start
-        .filter(|_| own_dates && s.status == Status::Deferred)
+        .filter(|_| show_start && s.status == Status::Deferred)
         .map(|d| short_date(d, today));
     let context = if no_context || depth > 0 || s.kind == Kind::Project {
         None
@@ -255,17 +253,13 @@ pub fn task_row(
             .map(|t| (t.name.clone(), t.color.clone()))
             .collect(),
         open: {
-            let follows = !m.owns_dates(id);
-            let (start, due) = if follows {
-                (s.effective_start, s.effective_due)
-            } else {
-                (t.start_date, t.due_date)
-            };
+            let (start, due) = m.dates(id)?;
             let top = focusflow_core::repeat::may_repeat(&m.snap, t);
             OpenFields {
-                start: start.map(|d| (d, short_date(d, today))),
-                due: due.map(|d| (d, short_date(d, today))),
-                dates_follow: follows,
+                start: start.date.map(|d| (d, short_date(d, today))),
+                due: due.date.map(|d| (d, short_date(d, today))),
+                start_follows: start.follows,
+                due_follows: due.follows,
                 repeat: t.repeat.filter(|_| top),
                 project: top.then(|| {
                     m.project_of(id)

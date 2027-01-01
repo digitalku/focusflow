@@ -46,6 +46,24 @@ fn new_tasks_go_to_the_end_of_their_list() {
 }
 
 #[test]
+fn a_task_beside_a_subtask_is_a_subtask_too() {
+    let mut m = model();
+    let p = m.add_project("Home", None).unwrap();
+    let top = m.add_task("top", Place::Under(p), false).unwrap();
+    let step = m.add_task("step", Place::Under(top), false).unwrap();
+    let inbox = m.add_task("inbox", Place::Inbox, false).unwrap();
+    for outline in [true, false] {
+        assert_eq!(m.place_beside(step, outline), (Some(top), step));
+        assert_eq!(m.place_beside(top, outline), (Some(p), top));
+        assert_eq!(m.place_beside(inbox, outline), (None, inbox));
+    }
+    // A done task takes no new subtask from a list that is not the outline.
+    m.complete(top, true).unwrap();
+    assert_eq!(m.place_beside(step, false), (Some(p), top));
+    assert_eq!(m.place_beside(step, true), (Some(top), step));
+}
+
+#[test]
 fn new_projects_get_the_default_review() {
     let mut m = model();
     let p = m.add_project("Home", None).unwrap();
@@ -491,7 +509,7 @@ fn a_new_task_takes_its_dates_and_repeat_where_it_may_have_them() {
     let a = m.add_new(&top, "a").unwrap();
     let t = m.snap.task(a).unwrap();
     assert_eq!((t.start_date, t.due_date, t.repeat), (day, day, Some(rule)));
-    // Inside another task: it follows that one, so none of them are kept.
+    // Inside another task: dates of its own, but no repeat.
     let inner = NewTask {
         start: day,
         repeat: Some(rule),
@@ -499,7 +517,13 @@ fn a_new_task_takes_its_dates_and_repeat_where_it_may_have_them() {
     };
     let b = m.add_new(&inner, "b").unwrap();
     let t = m.snap.task(b).unwrap();
-    assert_eq!((t.start_date, t.repeat), (None, None));
+    assert_eq!((t.start_date, t.repeat), (day, None));
+    // Without its own due date it shows the one it follows.
+    let (start, due) = m.dates(b).unwrap();
+    assert_eq!((start.date, start.follows), (day, false));
+    assert_eq!((due.date, due.follows), (day, true));
+    assert_eq!(m.row_shows_dates(b, 1), (true, false));
+    assert_eq!(m.row_shows_dates(a, 1), (true, true));
 }
 
 /// Every live item with its fields, to compare whole states.

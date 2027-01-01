@@ -2396,7 +2396,7 @@ impl App {
         let rows = [
             (
                 "n",
-                "New action under the selected one, in its project and with its dates",
+                "New action under the selected one, with its dates; next to a subtask, a subtask",
             ),
             (
                 "Ctrl+N",
@@ -2408,6 +2408,7 @@ impl App {
             ("f", "Flag or unflag"),
             ("w", "Waiting or not"),
             ("t", "Add a tag"),
+            ("g", "Go to the selected task in its project"),
             ("Shift+N", "New subtask in the selected task"),
             (
                 "Tab / Shift+Tab in a new task",
@@ -2522,6 +2523,7 @@ impl App {
             }
             gdk::Key::f => self.toggle_flag(),
             gdk::Key::w => self.toggle_waiting(),
+            gdk::Key::g => self.go_to_project(),
             gdk::Key::Menu => self.show_menu_for_selection(),
             gdk::Key::F10 if state.contains(gdk::ModifierType::SHIFT_MASK) => {
                 self.show_menu_for_selection();
@@ -3154,7 +3156,7 @@ fn connect(app: &Rc<App>) {
     }
 
     // Window actions
-    let actions: [(&str, AppAction); 20] = [
+    let actions: [(&str, AppAction); 21] = [
         ("undo", Box::new(|me| me.undo(false))),
         ("redo", Box::new(|me| me.undo(true))),
         ("search", Box::new(|me| me.open_search())),
@@ -3165,6 +3167,7 @@ fn connect(app: &Rc<App>) {
         ("new-folder", Box::new(|me| me.new_folder())),
         ("new-tag", Box::new(|me| me.new_tag())),
         ("focus", Box::new(|me| me.toggle_focus())),
+        ("go-to-project", Box::new(|me| me.go_to_project())),
         ("new-subtask", Box::new(|me| me.start_draft(true))),
         ("indent", Box::new(|me| me.shift_selected(true))),
         ("outdent", Box::new(|me| me.shift_selected(false))),

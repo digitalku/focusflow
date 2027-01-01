@@ -191,22 +191,18 @@ impl Bulk {
                 ""
             });
 
-        // Dates and energy: of the tasks that carry their own.
-        let own: Vec<_> = tasks.iter().filter(|t| m.owns_dates(t.id)).collect();
+        // The tasks' own dates, and the energy of those that carry their own.
+        let own: Vec<_> = tasks.iter().filter(|t| m.owns_energy(t.id)).collect();
         let nested = tasks.len() - own.len();
         for (row, dates) in [
             (
                 &self.start,
-                own.iter().map(|t| t.start_date).collect::<Vec<_>>(),
+                tasks.iter().map(|t| t.start_date).collect::<Vec<_>>(),
             ),
-            (&self.due, own.iter().map(|t| t.due_date).collect()),
+            (&self.due, tasks.iter().map(|t| t.due_date).collect()),
         ] {
             match common(dates.iter().copied()) {
-                None => {
-                    row.show(None, m.today, None);
-                    row.row.set_subtitle("Follow their actions");
-                    row.menu.set_sensitive(false);
-                }
+                None => row.show(None, m.today, None),
                 Some(Some(d)) => row.show(d, m.today, None),
                 Some(None) => {
                     row.show(None, m.today, None);
@@ -235,8 +231,8 @@ impl Bulk {
         }
         self.hint.set_visible(nested > 0);
         self.hint.set_label(&match nested {
-            1 => "1 subtask keeps the dates and energy of its action.".to_string(),
-            n => format!("{n} subtasks keep the dates and energy of their actions."),
+            1 => "1 subtask keeps the energy of its action.".to_string(),
+            n => format!("{n} subtasks keep the energy of their actions."),
         });
 
         // Tags on any of them, to take off.
@@ -318,8 +314,7 @@ impl Bulk {
             let set = move |app: &Rc<App>, ids: Vec<Uuid>, d: Option<NaiveDate>| {
                 app.keep_in_view(ids.iter().copied());
                 app.act(|m| {
-                    let own: Vec<Uuid> = ids.into_iter().filter(|&id| m.owns_dates(id)).collect();
-                    m.edit_tasks(&own, |t| {
+                    m.edit_tasks(&ids, |t| {
                         if start {
                             t.start_date = d;
                         } else {
@@ -348,7 +343,7 @@ impl Bulk {
                 return;
             };
             app.act(|m| {
-                let own: Vec<Uuid> = ids.into_iter().filter(|&id| m.owns_dates(id)).collect();
+                let own: Vec<Uuid> = ids.into_iter().filter(|&id| m.owns_energy(id)).collect();
                 m.edit_tasks(&own, |t| t.energy = e)
             });
         }));

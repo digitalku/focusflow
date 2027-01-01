@@ -220,6 +220,28 @@ fn forecast_groups() {
 }
 
 #[test]
+fn forecast_lists_subtasks_with_dates_of_their_own() {
+    let mut k = Kit::new();
+    let top = k.action(None, "Trip");
+    k.t(top).due_date = Some(d(2027, 1, 20));
+    k.action(Some(top), "Pack");
+    let visa = k.action(Some(top), "Visa");
+    k.t(visa).due_date = Some(today());
+    k.action(Some(visa), "Photo");
+    // The trip itself has no group yet; only the dated subtask is listed.
+    assert_eq!(
+        show(&k, Perspective::Forecast, NONE),
+        ["# Today", "Visa", "  Photo"]
+    );
+    // In one group with its parent it is listed once, under it.
+    k.t(top).due_date = Some(today());
+    assert_eq!(
+        show(&k, Perspective::Forecast, NONE),
+        ["# Today", "Trip", "  Pack", "  Visa", "    Photo"]
+    );
+}
+
+#[test]
 fn forecast_includes_dated_projects() {
     let mut k = Kit::new();
     let p = k.project("Launch", ProjectType::Parallel);

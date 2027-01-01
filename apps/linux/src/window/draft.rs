@@ -6,9 +6,10 @@
 //! The row is open: start and due dates, project and flag can be
 //! set before the task is added.
 //!
-//! Next to a selected task, the new task goes in that task's project (in
-//! every view, not only the outline ones) and starts with its start and due
-//! dates; the rows Enter opens after it keep them.
+//! Next to a selected task, the new task is its next sibling (in every
+//! view, not only the outline ones): next to a subtask, a subtask of the
+//! same task. It starts with its start and due dates; the rows Enter opens
+//! after it keep them.
 
 use std::rc::Rc;
 
@@ -19,7 +20,7 @@ use gtk::glib;
 use gtk::prelude::*;
 
 use super::{App, Nav, rowctl};
-use crate::model::{NewTask, Place};
+use crate::model::{Model, NewTask, Place};
 use crate::openrow::{Edit, OpenFields};
 use crate::rows::{RowData, short_date};
 
@@ -38,6 +39,13 @@ pub(super) struct Draft {
     /// Start and due taken from the selected task; the next row (after
     /// Enter) starts with them too.
     dates: (Option<NaiveDate>, Option<NaiveDate>),
+}
+
+/// The start and due dates set on the task itself.
+fn own_dates(m: &Model, id: uuid::Uuid) -> (Option<NaiveDate>, Option<NaiveDate>) {
+    m.snap
+        .task(id)
+        .map_or((None, None), |t| (t.start_date, t.due_date))
 }
 
 /// How deep a row is drawn; `None` for rows outside the outline.
@@ -85,9 +93,8 @@ impl App {
         self.show_draft();
     }
 
-    /// A draft that is the selected task's next sibling. In the outline
-    /// views that is its real place; in the others the row only shows
-    /// there, and the task goes where the view puts new tasks.
+    /// A draft that is the selected task's next sibling. With no task
+    /// selected it goes where the view puts new tasks.
     fn sibling_draft(&self) -> Draft {
         let (place, flagged, tags) = self.place_for_new();
         let mut draft = Draft {
@@ -130,21 +137,13 @@ impl App {
                     }
                     return draft;
                 }
-                // Its dates are its top-level action's (an action inside
-                // another follows it).
-                let state = m.computed.get(id);
-                let top = state.and_then(|s| s.top_level_id).unwrap_or(id);
-                if let Some(top) = m.snap.task(top) {
-                    draft.dates = (top.start_date, top.due_date);
-                }
-                draft.new = if outline {
-                    // Right under it, at its level.
-                    new(t.parent_id.map_or(Place::Inbox, Place::Under), Some(id))
-                } else {
-                    // Its project (or the Inbox), right after its action.
-                    let project = state.and_then(|s| s.project_id);
-                    new(project.map_or(Place::Inbox, Place::Under), Some(top))
-                };
+                // Right under it, at its level: next to a subtask, a
+                // subtask of the same task.
+                let (parent, after) = m.place_beside(id, outline);
+                // With its own dates; without them a subtask follows the
+                // task it is in.
+                draft.dates = own_dates(&m, after);
+                draft.new = new(parent.map_or(Place::Inbox, Place::Under), Some(after));
                 draft.new.start = draft.dates.0;
                 draft.new.due = draft.dates.1;
             }
@@ -212,8 +211,8 @@ impl App {
     /// What the new-task row shows of what the task will be added with.
     fn draft_fields(&self, new: &NewTask) -> OpenFields {
         let m = self.model.borrow();
-        // Right in the Inbox or a project it has its own dates and may
-        // repeat; inside another task it follows that one.
+        // Right in the Inbox or a project it may repeat; inside another
+        // task it follows that one's dates until it has its own.
         let project = match new.place {
             Place::Inbox => Some("Inbox".to_string()),
             Place::Under(p) => m
@@ -223,12 +222,20 @@ impl App {
                 .map(|t| t.title.clone()),
         };
         let top = project.is_some();
-        let shown =
-            |d: Option<chrono::NaiveDate>| d.filter(|_| top).map(|d| (d, short_date(d, m.today)));
+        let inside = match new.place {
+            Place::Under(p) if !top => m.computed.get(p),
+            _ => None,
+        };
+        let (start, due) = (
+            inside.and_then(|s| s.effective_start),
+            inside.and_then(|s| s.effective_due),
+        );
+        let shown = |d: Option<NaiveDate>| d.map(|d| (d, short_date(d, m.today)));
         OpenFields {
-            start: shown(new.start),
-            due: shown(new.due),
-            dates_follow: !top,
+            start: shown(new.start.or(start)),
+            due: shown(new.due.or(due)),
+            start_follows: new.start.is_none() && start.is_some(),
+            due_follows: new.due.is_none() && due.is_some(),
             repeat: new.repeat.filter(|_| top),
             project,
             flagged: new.flagged,
@@ -389,10 +396,13 @@ impl App {
             let Some(above) = d.new.after else {
                 return;
             };
+            // Dates it only took from the task beside it stay behind: it
+            // follows the one it is in now.
+            let was = std::mem::take(&mut d.dates);
             d.new = NewTask {
                 id: d.new.id,
-                start: d.new.start,
-                due: d.new.due,
+                start: d.new.start.filter(|_| d.new.start != was.0),
+                due: d.new.due.filter(|_| d.new.due != was.1),
                 ..NewTask::new(Place::Under(above))
             };
             d.below = Some(Item::Task(above));
@@ -409,11 +419,14 @@ impl App {
             if p.is_project() {
                 return;
             }
+            // Beside that one now: with its dates, unless set in the row.
+            let was = std::mem::replace(&mut d.dates, own_dates(&m, parent));
+            let kept = |d: Option<NaiveDate>, was, new| if d == was { new } else { d };
             d.new = NewTask {
                 id: d.new.id,
                 after: Some(parent),
-                start: d.new.start,
-                due: d.new.due,
+                start: kept(d.new.start, was.0, d.dates.0),
+                due: kept(d.new.due, was.1, d.dates.1),
                 ..NewTask::new(p.parent_id.map_or(Place::Inbox, Place::Under))
             };
             d.below = Some(Item::Task(parent));
@@ -538,7 +551,8 @@ mod tests {
             open: OpenFields {
                 start: None,
                 due: None,
-                dates_follow: false,
+                start_follows: false,
+                due_follows: false,
                 repeat: None,
                 project: None,
                 flagged: false,

@@ -115,17 +115,13 @@ impl DateRow {
 
     pub(crate) fn show(&self, date: Option<NaiveDate>, today: NaiveDate, follows: Option<&str>) {
         let text = match (date, follows) {
-            (Some(d), _) => short_date(d, today),
+            (Some(d), Some(from)) => format!("{} · follows “{from}”", short_date(d, today)),
+            (Some(d), None) => short_date(d, today),
             (None, _) => "None".into(),
         };
-        let text = match follows {
-            Some(from) => format!("{text} · follows “{from}”"),
-            None => text,
-        };
         self.row.set_subtitle(&glib::markup_escape_text(&text));
-        let editable = follows.is_none();
-        self.menu.set_sensitive(editable);
-        self.clear.set_sensitive(editable && date.is_some());
+        self.clear
+            .set_sensitive(follows.is_none() && date.is_some());
         let d = date.unwrap_or(today);
         if let Ok(dt) = glib::DateTime::from_local(
             d.format("%Y").to_string().parse().unwrap_or(2026),
@@ -754,18 +750,18 @@ impl Inspector {
         self.flagged.set_active(t.flagged);
         self.waiting.set_visible(!t.is_project());
 
-        let follows = (!m.owns_dates(id))
+        let follows = (!m.owns_energy(id))
             .then(|| s.top_level_id.and_then(|tl| m.snap.task(tl)))
             .flatten()
             .map(|tl| tl.title.clone());
         let follows = follows.as_deref();
-        let (start, due) = if follows.is_some() {
-            (s.effective_start, s.effective_due)
-        } else {
-            (t.start_date, t.due_date)
-        };
-        self.start.show(start, m.today, follows);
-        self.due.show(due, m.today, follows);
+        // A subtask without its own date follows the task it is in.
+        let inside = m.snap.parent_of(t).map(|p| p.title.as_str());
+        if let Some((start, due)) = m.dates(id) {
+            for (row, d) in [(&self.start, start), (&self.due, due)] {
+                row.show(d.date, m.today, inside.filter(|_| d.follows));
+            }
+        }
         let may_repeat = focusflow_core::repeat::may_repeat(&m.snap, t);
         self.repeat.set_visible(may_repeat);
         self.repeat

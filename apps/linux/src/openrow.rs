@@ -18,8 +18,9 @@ pub struct OpenFields {
     /// The dates shown: the task's own, or those it follows.
     pub start: Option<(NaiveDate, String)>,
     pub due: Option<(NaiveDate, String)>,
-    /// The dates come from the task it is inside, and are changed there.
-    pub dates_follow: bool,
+    /// The date is that of the task it is inside: it has none of its own.
+    pub start_follows: bool,
+    pub due_follows: bool,
     /// Shown as an icon on the title line; set in the inspector. Only
     /// top-level actions repeat (domain-model §7).
     pub repeat: Option<Repeat>,
@@ -91,12 +92,11 @@ fn unit_name(u: Unit) -> &'static str {
 /// The controls line: Start, Due, Project, Tags (tasks only) and the flag.
 pub fn controls(f: &OpenFields, target: Target, tags: Option<&str>, send: &Send) -> gtk::Box {
     let line = gtk::Box::new(gtk::Orientation::Horizontal, 2);
-    let follows = f.dates_follow.then_some("Follows the task it is in");
-    line.append(&date_button(f.start.as_ref(), false, follows, {
+    line.append(&date_button(f.start.as_ref(), false, f.start_follows, {
         let send = send.clone();
         move |d| send(Edit::Start(d))
     }));
-    line.append(&date_button(f.due.as_ref(), true, follows, {
+    line.append(&date_button(f.due.as_ref(), true, f.due_follows, {
         let send = send.clone();
         move |d| send(Edit::Due(d))
     }));
@@ -226,12 +226,12 @@ fn detail_menu(content: &gtk::Box, popover: &gtk::Popover, tip: &str) -> gtk::Me
 }
 
 /// The start or due date, with a calendar to pick one and Clear to take
-/// it away. `follows` names where dates that are not the task's own come
-/// from; they cannot be changed here then.
+/// it away. A date that `follows` the task it is inside is dim, and picking
+/// one gives the task its own.
 fn date_button(
     date: Option<&(NaiveDate, String)>,
     due: bool,
-    follows: Option<&str>,
+    follows: bool,
     picked: impl Fn(Option<NaiveDate>) + 'static,
 ) -> gtk::MenuButton {
     let (icon, word) = if due {
@@ -243,7 +243,7 @@ fn date_button(
         Some((_, s)) => format!("{word} {s}"),
         None => word.to_string(),
     };
-    let content = detail_content(icon, &label, date.is_none());
+    let content = detail_content(icon, &label, date.is_none() || follows);
     let calendar = gtk::Calendar::new();
     if let Some((d, _)) = date
         && let Ok(dt) =
@@ -253,16 +253,15 @@ fn date_button(
     }
     let body = date_body(&calendar);
     let clear = gtk::Button::with_label("Clear");
-    clear.set_sensitive(date.is_some());
+    clear.set_sensitive(date.is_some() && !follows);
     body.append(&clear);
     let popover = gtk::Popover::builder().child(&body).build();
     let tip = match follows {
-        Some(f) => f,
-        None if due => "Due date",
-        None => "Start date: the task is not available before it",
+        true => "Follows the task it is in. Pick a date to give it its own",
+        false if due => "Due date",
+        false => "Start date: the task is not available before it",
     };
     let button = detail_menu(&content, &popover, tip);
-    button.set_sensitive(follows.is_none());
     let picked = Rc::new(picked);
     {
         let picked = picked.clone();

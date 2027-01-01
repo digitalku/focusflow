@@ -108,6 +108,14 @@ pub struct Model {
     history: undo::History,
 }
 
+/// A date as an editor shows it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ShownDate {
+    pub date: Option<NaiveDate>,
+    /// It is the date of what the task is in; the task has none of its own.
+    pub follows: bool,
+}
+
 impl Model {
     pub fn new(store: Store) -> Result<Self> {
         Self::build(store, None)
@@ -282,12 +290,11 @@ impl Model {
         let mut t = Task::new(new.id, title.trim(), order, Utc::now());
         t.parent_id = parent;
         t.flagged = new.flagged;
-        // Dates and repeat belong to top-level actions; one inside another
-        // follows it (domain-model §4, §7).
+        t.start_date = new.start;
+        t.due_date = new.due;
+        // Only top-level actions repeat (domain-model §7).
         let top_level = parent.is_none_or(|p| self.snap.task(p).is_some_and(Task::is_project));
         if top_level {
-            t.start_date = new.start;
-            t.due_date = new.due;
             t.repeat = new.repeat;
         }
         let id = t.id;
@@ -1229,9 +1236,63 @@ impl Model {
         s.project_id.and_then(|p| self.snap.task(p))
     }
 
-    /// Whether the task carries its own dates and energy (projects, top-level
-    /// actions and Inbox items); nested actions follow theirs (§4).
-    pub fn owns_dates(&self, id: Uuid) -> bool {
+    /// Where a task added next to the action `id` goes: its parent (`None`
+    /// for the Inbox) and the task it comes right after. It is a sibling of
+    /// `id` in every view, so next to a subtask it is a subtask too. Only
+    /// where the list is not the `outline`, a parent that is done or dropped
+    /// takes no new subtask there: it goes in the project (or the Inbox),
+    /// after the top-level action.
+    pub fn place_beside(&self, id: Uuid, outline: bool) -> (Option<Uuid>, Uuid) {
+        let parent = self
+            .snap
+            .task(id)
+            .and_then(|t| self.snap.parent_of(t))
+            .map(|p| p.id);
+        let open = parent
+            .and_then(|p| self.computed.get(p))
+            .is_none_or(|s| s.is_remaining());
+        if outline || open {
+            return (parent, id);
+        }
+        let state = self.computed.get(id);
+        (
+            state.and_then(|s| s.project_id),
+            state.and_then(|s| s.top_level_id).unwrap_or(id),
+        )
+    }
+
+    /// The start and due dates to show for editing: the task's own, or for
+    /// a nested action without one, the date it follows.
+    pub fn dates(&self, id: Uuid) -> Option<(ShownDate, ShownDate)> {
+        let t = self.snap.task(id)?;
+        let s = self.computed.get(id)?;
+        let nested = s.kind == Kind::Nested;
+        let shown = |own: Option<NaiveDate>, effective: Option<NaiveDate>| {
+            let followed = effective.filter(|_| nested && own.is_none());
+            ShownDate {
+                date: own.or(followed),
+                follows: followed.is_some(),
+            }
+        };
+        Some((
+            shown(t.start_date, s.effective_start),
+            shown(t.due_date, s.effective_due),
+        ))
+    }
+
+    /// Whether a list row `depth` deep shows the task's start and due dates.
+    /// Dates show where they are set; other nested rows under a dated row
+    /// would only repeat them.
+    pub fn row_shows_dates(&self, id: Uuid, depth: u32) -> (bool, bool) {
+        let top = depth == 0 || self.owns_energy(id);
+        let own = |f: fn(&Task) -> Option<NaiveDate>| self.snap.task(id).and_then(f).is_some();
+        (top || own(|t| t.start_date), top || own(|t| t.due_date))
+    }
+
+    /// Whether the task carries its own energy (top-level actions and Inbox
+    /// items; projects have none to follow); nested actions follow theirs
+    /// (§4).
+    pub fn owns_energy(&self, id: Uuid) -> bool {
         self.computed
             .get(id)
             .is_some_and(|s| s.kind != Kind::Nested)

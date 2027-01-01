@@ -10,7 +10,7 @@ use focusflow_core::views::{Focus, Item, Perspective};
 use gtk::prelude::*;
 use gtk::{gdk, gio, glib, graphene};
 
-use super::{App, Nav, rowctl};
+use super::{App, Nav, Selection, rowctl};
 use crate::model::TreeLine;
 use crate::rows::RowData;
 
@@ -204,6 +204,76 @@ impl App {
     /// Pick a folder or project in the column, as a click would.
     pub(super) fn pick_in_column(self: &Rc<Self>, scope: Focus) {
         self.set_project_scope(Some(scope));
+    }
+
+    /// Whether the list is this project, picked in the column.
+    pub(super) fn shows_project(&self, project: uuid::Uuid) -> bool {
+        self.nav.get() == Nav::Perspective(Perspective::Projects)
+            && self.search.borrow().trim().is_empty()
+            && self.project_scope.get() == Some(Focus::Project(project))
+    }
+
+    /// Open the selected action's project in Projects, with the action
+    /// selected there. A focus elsewhere ends, and so does a quick filter
+    /// that leaves the action out.
+    pub(super) fn go_to_project(self: &Rc<Self>) {
+        // Text left in a new-task row is kept, as when leaving the row.
+        self.end_draft();
+        let Some(id) = self.selected_task() else {
+            return self.toast("Select a task to go to it in its project");
+        };
+        let (project, around) = {
+            let m = self.model.borrow();
+            let Some(project) = m.project_of(id).map(|p| p.id) else {
+                drop(m);
+                return self.toast("This task is not in a project");
+            };
+            // The tasks it is inside, up to the project.
+            let mut around = vec![id];
+            let mut at = m.snap.task(id);
+            while let Some(p) = at.and_then(|t| m.snap.parent_of(t)) {
+                if around.contains(&p.id) {
+                    break;
+                }
+                around.push(p.id);
+                at = Some(p);
+            }
+            (project, around)
+        };
+        let scope = Focus::Project(project);
+        let listed = |within: Option<Focus>| {
+            let tree = self.model.borrow().project_tree(within);
+            tree.iter().any(|l| l.item == scope)
+        };
+        if !listed(None) {
+            return self.toast("Its project is completed or dropped");
+        }
+        if self.focus.get().is_some() && !listed(self.focus.get()) {
+            self.set_focus(None);
+        }
+        self.go(Nav::Perspective(Perspective::Projects));
+        self.pick_in_column(scope);
+        // In sight: what it is inside is open, and the view options do not
+        // hide any of it until the user leaves the list.
+        {
+            let mut collapsed = self.collapsed.borrow_mut();
+            for t in &around[1..] {
+                collapsed.remove(t);
+            }
+        }
+        self.keep_in_view(around);
+        self.refresh();
+        let sel = Selection::Task(id);
+        if self.index_of(sel).is_none() && !self.filter.borrow().is_empty() {
+            self.clear_filter();
+        }
+        self.select(sel);
+        // The keys go on from the task, not from the top of the list.
+        if let Some(i) = self.index_of(sel) {
+            self.ui
+                .list_view
+                .scroll_to(i as u32, gtk::ListScrollFlags::FOCUS, None);
+        }
     }
 
     /// The title of the Projects list: the picked folder or project.

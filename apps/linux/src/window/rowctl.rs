@@ -649,7 +649,11 @@ impl App {
                         (false, true) => "Focus",
                         (false, false) => "Focus on Its Project",
                     };
-                    section(&[(label, "win.focus", Some("<Control><Shift>f"))]);
+                    let mut third = vec![(label, "win.focus", Some("<Control><Shift>f"))];
+                    if !project && !self.shows_project(p) {
+                        third.insert(0, ("Go to Task in Project", "win.go-to-project", Some("g")));
+                    }
+                    section(&third);
                 }
                 section(&[
                     (if dropped { "Undrop" } else { "Drop" }, "win.drop", None),

@@ -125,7 +125,7 @@ fun TaskMenu(model: AppModel, row: RowData, near: Siblings, onAdd: (() -> Unit)?
             MenuLine(Icons.Outlined.HourglassEmpty, if (row.waiting) "Not waiting any more" else "Waiting for someone", onClick = run {
                 model.setStatus(row.id, if (row.waiting) "active" else "waiting")
             })
-            if (!row.nested) MenuLine(Icons.Outlined.Event, "Due date…") { dating = true }
+            MenuLine(Icons.Outlined.Event, "Due date…") { dating = true }
         }
         if (!row.isProject) {
             MenuLine(Icons.AutoMirrored.Outlined.DriveFileMove, "Move to…") { moving = true }

@@ -43,7 +43,7 @@ importer (Appendix A). How the data moves between devices is in [`sync-design.md
 | **Inbox** | Actions not yet placed in a project. |
 | **Tag** | A context or label (a place, a person, a tool, a mood). Tags nest. An action can have many. |
 | **Perspective** | A saved way of looking at actions: which ones, grouped and sorted how. |
-| **Top-level action** | An Inbox item or a direct child of a project. It carries the dates, energy and repeat; everything below it follows (§4). |
+| **Top-level action** | An Inbox item or a direct child of a project. It carries the energy and repeat, and usually the dates; what is below it follows, unless it has dates of its own (§4). |
 | **Start date** | The day a task becomes actionable. Before it, the task is *deferred* and hidden by default. |
 | **Energy** | How much a task asks of you: low, medium or high. |
 | **Available** | Can be worked on now (§5). |
@@ -93,8 +93,8 @@ attributes (title, note, dates, flag, tags, repeat, completion).
 | `archived_at` | timestamp \| null | Set by "Archive completed before <date>" on completed or dropped items. Archived items leave the normal views (only Completed can show them) and move to the sync archive files (sync-design §3). |
 | `flagged` | bool | The task's own; not inherited. |
 | `waiting` | bool | Waiting for someone else: a sub-state of `active`, not a completion state (§5). The task's own, at any level; not inherited. Kept when completing or un-completing. |
-| `start_date` | date \| null | When the task becomes actionable. A start date after today means **deferred**. Projects and top-level actions only (§4). |
-| `due_date` | date \| null | Deadline. Projects and top-level actions only. |
+| `start_date` | date \| null | When the task becomes actionable. A start date after today means **deferred**. Any task; a nested action without one follows the action it is in (§4). |
+| `due_date` | date \| null | Deadline. Any task; a nested action without one follows the action it is in (§4). |
 | `energy` | `low` \| `medium` \| `high` \| null | How much the task asks of you. null = not set. Top-level actions only. |
 | `estimate_min` | integer \| null | Estimated duration in minutes. |
 | `repeat` | object \| null | §7. Top-level actions only. |
@@ -113,9 +113,9 @@ A project never has a `parent_id`, and only projects have a `folder_id`.
 Projects do not nest inside other projects; use folders or action groups.
 
 A **top-level action** is an Inbox item or a direct child of a project. Only
-top-level actions carry `start_date`, `due_date`, `energy` and `repeat`;
-everything nested below one **follows** it (§4). This keeps planning in one
-place: you schedule the piece of work, not each of its steps.
+top-level actions carry `energy` and `repeat`. Everything nested below one
+**follows** its dates (§4), so you can schedule the piece of work and not each
+of its steps; a step that needs its own `start_date` or `due_date` can have it.
 
 A **project** may also carry `start_date` and `due_date` (not energy, not
 repeat). They are a shortcut for "everything in this project starts on X and
@@ -221,22 +221,23 @@ Two kinds, kept apart:
 
 | Effective value | Rule |
 |---|---|
-| Start | A top-level action: the **later** of its own and its project's start. A nested action: its top-level action's effective start, read-only. |
-| Due | A top-level action: the **earlier** of its own and its project's due. A nested action: its top-level action's effective due, read-only. |
+| Start | A top-level action: the **later** of its own and its project's start. A nested action: the **later** of its own and its parent's effective start; the parent's when it has none. |
+| Due | A top-level action: the **earlier** of its own and its project's due. A nested action: the **earlier** of its own and its parent's effective due; the parent's when it has none. |
 | Energy | A top-level action uses its own. A nested action uses its top-level action's, read-only. |
 | Repeat | Only top-level actions repeat; their subtree is copied with them (§7). |
 | Flagged | The task's own. |
 | Status | Completed or dropped if **any ancestor** is; the nearest one decides which. |
 | Tags | The task's own tags, at every level. Tags do not inherit. |
 
-Nested actions never store their own start, due, energy or repeat. Moving an
-action deeper clears them; moving a nested action up to top level gives it
-empty values to fill in. In the Inspector these fields show the followed
-values, read-only.
+Nested actions do not use energy or repeat of their own; in the Inspector
+energy shows the followed value, read-only. Start and due show the followed
+date, marked as such, until the nested action is given its own; clearing it
+follows again. A task keeps its own dates when it is moved in or out.
 
-A nested action follows its top-level action **for visibility too**: when the
-top-level action is deferred, everything under it is deferred, and it is
-hidden or shown dimmed together with it. In the same way a project with a
+A nested action follows the action it is in **for visibility too**: when that
+one is deferred, everything under it is deferred, and it is hidden or shown
+dimmed together with it. A nested action can start later than that, not
+earlier. In the same way a project with a
 start date after today is deferred together with everything in it.
 
 Example: project "Tax return" has start 1 March and due 31 March. Its actions
@@ -313,7 +314,8 @@ next one:
 
 - The next occurrence is a fresh copy with the new dates. The `repeat` rule
   **moves** to it, so completing the old one again cannot create a duplicate.
-- Its subtree is copied with every status reset (`completed`, `waiting`
+- Its subtree is copied, dates of its own moved by as many days as the start
+  (or, without one, the due date) moved, with every status reset (`completed`, `waiting`
   cleared): the next occurrence always starts Active. Tags are copied.
 - It goes at the end of its sibling group.
 - Its id is **UUIDv5(completed occurrence id)**, and every copied child gets
@@ -356,7 +358,7 @@ whatever tags the steps carry.
 | **Inbox** | Inbox items. An item given a project here stays in the list, marked "→ project name", until the user leaves the Inbox or presses **Clean Up**. This is view state only: the data moves at once. |
 | **Projects** | Folders and projects as a tree, with their actions. |
 | **Tags** | The tag tree; selecting a tag shows its actions. |
-| **Forecast** | Remaining dated actions in groups: **Overdue** (due before today), **Today** (starts today, or no start and due today), **Already started** (start before today, not overdue), **Upcoming** (start after today; only with "show deferred" on). Projects with a start or due date appear in the same groups. Flagging does not add to Forecast. |
+| **Forecast** | Remaining dated actions in groups: **Overdue** (due before today), **Today** (starts today, or no start and due today), **Already started** (start before today, not overdue), **Upcoming** (start after today; only with "show deferred" on). Projects with a start or due date appear in the same groups, and so do nested actions with a date of their own; other nested actions come along under their action. Flagging does not add to Forecast. |
 | **Flagged** | Remaining flagged actions. |
 | **No Date** | Remaining actions with no effective start and no effective due date: the "someday" pile. Nothing here can be deferred, so it has no "show deferred" toggle. |
 | **Completed** | Completed items, newest first, with "Archive completed before <date>" (§11). |
@@ -430,7 +432,7 @@ UI details belong in the UI documents.
 | No Date ("someday") view | Built-in No Date perspective (§8). |
 | Trash with Restore | Recently deleted with Restore, kept 30 days, then purged (§9). |
 | Completed log with "Clear before <date>" | "Archive completed before <date>": archived items leave the normal views and the active sync file (sync-design §3, `archive/`). |
-| Start date = defer; due date; both calendar dates, set on the top-level action and followed by everything under it | §3.2, §4. |
+| Start date = defer; due date; both calendar dates, set on the top-level action and followed by everything under it that has none of its own | §3.2, §4. |
 | Energy (low / medium / high), followed like the dates | `energy` field (§3.2) and the quick filter (§3.6). |
 | Waiting for someone: a sub-state of active with a badge, a "show waiting" toggle (off by default), reset on repeat | `waiting` field (§3.2, §5), same rules. |
 | Repeat `{unit, interval, from}` anchored on the start date; spawn the next occurrence, the rule moves to it, tags and subtasks copied and reset | §7, same rules. |

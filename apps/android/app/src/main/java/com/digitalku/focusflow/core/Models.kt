@@ -101,9 +101,12 @@ data class TaskDetail(
     val flagged: Boolean,
     @SerialName("project_role") val projectRole: ProjectRole? = null,
     val sequential: Boolean,
-    @SerialName("owns_dates") val ownsDates: Boolean,
     val start: String? = null,
+    /** The date is that of the task it is in: it has none of its own. */
+    @SerialName("start_follows") val startFollows: Boolean = false,
     val due: String? = null,
+    @SerialName("due_follows") val dueFollows: Boolean = false,
+    @SerialName("owns_energy") val ownsEnergy: Boolean,
     val energy: String? = null,
     @SerialName("may_repeat") val mayRepeat: Boolean,
     val repeat: Repeat? = null,

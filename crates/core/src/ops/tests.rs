@@ -90,6 +90,7 @@ fn completing_a_repeating_task_creates_the_next_occurrence() {
     k.t(chores).waiting = true;
     let step = k.action(Some(chores), "Vacuum");
     let sub = k.action(Some(step), "Empty bag");
+    k.t(sub).due_date = Some(d(2026, 12, 14));
     let tag = k.tag("Home", None, TagStatus::Active);
     k.link(chores, tag);
     k.link(sub, tag);
@@ -127,7 +128,9 @@ fn completing_a_repeating_task_creates_the_next_occurrence() {
         (s.status, s.completed_at, s.parent_id),
         (TaskStatus::Active, None, Some(next))
     );
-    assert_eq!(k.snap.task(sub_copy).unwrap().parent_id, Some(step_copy));
+    let s = k.snap.task(sub_copy).unwrap();
+    assert_eq!(s.parent_id, Some(step_copy));
+    assert_eq!(s.due_date, Some(d(2026, 12, 21)), "moves with the start");
 
     let state = compute(
         &k.snap,

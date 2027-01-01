@@ -328,11 +328,12 @@ fn change(name: &str, v: Value) -> Result<Change, String> {
     })
 }
 
-/// Dates, energy and repeat live on top-level actions only (domain-model §4).
+/// Energy and repeat live on top-level actions only (domain-model §4).
 fn allowed(m: &Model, id: Uuid, name: &str) -> bool {
     match name {
-        "start" | "due" => m.owns_dates(id),
-        "energy" | "repeat" => m.owns_dates(id) && m.snap.task(id).is_some_and(|t| !t.is_project()),
+        "energy" | "repeat" => {
+            m.owns_energy(id) && m.snap.task(id).is_some_and(|t| !t.is_project())
+        }
         _ => true,
     }
 }

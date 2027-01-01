@@ -182,13 +182,13 @@ private fun EditorBody(model: AppModel, t: TaskDetail) {
     Property(
         Icons.AutoMirrored.Outlined.Label, "Tags", t.tags.joinToString { it.name }.ifEmpty { null },
     ) { picking = "tags" }
-    val follows = if (t.ownsDates) null else "Follows its main task"
+    val inside = "Follows “${t.parent?.title.orEmpty()}”"
     Property(
-        Icons.Outlined.PlayCircle, "Start", t.start?.let(::longDate), follows,
+        Icons.Outlined.PlayCircle, "Start", t.start?.let(::longDate), if (t.startFollows) inside else null, editable = true,
         onClear = { setDate("start", null) },
     ) { picking = "start" }
     Property(
-        Icons.Outlined.Event, "Due", t.due?.let(::longDate), follows,
+        Icons.Outlined.Event, "Due", t.due?.let(::longDate), if (t.dueFollows) inside else null, editable = true,
         onClear = { setDate("due", null) },
     ) { picking = "due" }
     if (t.mayRepeat) {
@@ -196,13 +196,13 @@ private fun EditorBody(model: AppModel, t: TaskDetail) {
     }
     if (role == null) {
         val energy = t.energy?.replaceFirstChar(Char::uppercase)
-        if (t.ownsDates) {
+        if (t.ownsEnergy) {
             Property(
                 Icons.Outlined.BatteryChargingFull, "Energy", energy,
                 onClear = { model.edit(id) { put("energy", null as String?) } },
             ) { picking = "energy" }
         } else if (energy != null) {
-            Property(Icons.Outlined.BatteryChargingFull, "Energy", energy, follows) {}
+            Property(Icons.Outlined.BatteryChargingFull, "Energy", energy, "Follows its main task") {}
         }
     }
 
@@ -305,13 +305,14 @@ private fun NewStep(onAdd: (String) -> Unit) {
     )
 }
 
-/** One field: icon, name, value. [follows] says why it cannot be changed here. */
+/** One field: icon, name, value. [follows] says where a value that is not its own comes from. */
 @Composable
 private fun Property(
-    icon: ImageVector, label: String, value: String?, follows: String? = null, onClear: (() -> Unit)? = null, onClick: () -> Unit,
+    icon: ImageVector, label: String, value: String?, follows: String? = null,
+    editable: Boolean = follows == null, onClear: (() -> Unit)? = null, onClick: () -> Unit,
 ) {
     Row(
-        Modifier.fillMaxWidth().clickable(enabled = follows == null, onClick = onClick).heightIn(min = 52.dp)
+        Modifier.fillMaxWidth().clickable(enabled = editable, onClick = onClick).heightIn(min = 52.dp)
             .padding(start = 20.dp, end = 4.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
@@ -321,7 +322,7 @@ private fun Property(
         Text(label, Modifier.width(76.dp), color = quiet, style = MaterialTheme.typography.bodyMedium)
         Column(Modifier.weight(1f)) {
             Text(
-                value ?: "None", color = if (value == null) quiet else LocalContentColor.current,
+                value ?: "None", color = if (value == null || follows != null) quiet else LocalContentColor.current,
                 maxLines = 2, overflow = TextOverflow.Ellipsis,
             )
             if (follows != null) Text(follows, style = MaterialTheme.typography.bodySmall, color = quiet)

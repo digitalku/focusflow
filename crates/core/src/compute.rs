@@ -16,9 +16,10 @@ pub enum Kind {
     Project,
     /// An action with no project and no parent.
     InboxItem,
-    /// A direct child of a project. Carries dates, energy and repeat.
+    /// A direct child of a project. Carries energy and repeat.
     TopLevel,
-    /// Below another action. Follows its top-level action.
+    /// Below another action. May have its own dates; its energy is its
+    /// top-level action's.
     Nested,
 }
 
@@ -223,7 +224,11 @@ impl Walker<'_> {
             }
             Kind::Nested => {
                 let p = parent.expect("nested action has a parent");
-                (p.start, p.due, p.energy)
+                (
+                    later(task.start_date, p.start),
+                    earlier(task.due_date, p.due),
+                    p.energy,
+                )
             }
         };
 
